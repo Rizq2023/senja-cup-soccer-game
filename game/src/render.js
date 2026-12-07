@@ -3,18 +3,18 @@
 // canvas text; the crowd is a seeded field of dots that jumps with the
 // excitement level, and the ball leaves a streak when it flies.
 //
-// Visual style (v2, after the "Senja Cup 2026" target mockup): players are
-// small 2D figures (body, head, arms, legs, running pose) instead of plain
-// numbered circles; the ball is a classic black-and-white panel ball; hard
-// shots leave a thick golden glowing arc; the keeper dives horizontally on
-// shots; gold "SENJA CUP 2026" ad boards line the top of the pitch; a
-// minimap and player info panels (stamina + shot power, real state values)
-// sit at the bottom; floodlight glow, camera flashes and a confetti fringe
-// give the evening-match atmosphere. Still flat 2D canvas — no 3D, no
-// network, no eval, no service worker. Mechanics live elsewhere; this file
-// only decides how the state looks.
+// Visual style (v5 premium, Fase 2 integration): players are drawn with the
+// C — Hybrid character system (characters.js): a detailed sprite head +
+// procedural SVG body, 80px visual tall (Fase 1.5 — most balanced size).
+// The physics still uses PLAYER.radius = 15, only the picture grows; the
+// ball grows with them so it stays head-sized. A goal celebration zooms
+// the camera onto the scorer (cinematic close-up, like the mockup's goal
+// panel) and full time zooms onto the celebration. Still flat 2D canvas —
+// no 3D, no network, no eval, no service worker. Mechanics live elsewhere;
+// this file only decides how the state looks.
 import { BALL, CELEBRATION_SECONDS, CLUBS, FIELD, FONT, GOAL, PALETTE, PITCH, PLAYER } from './config.js';
 import { createRandom } from './random.js';
+import { VIS_H, drawCharacter } from './characters.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_CUP = 'cup';
@@ -24,12 +24,137 @@ export const SCREEN_OVER = 'over';
 
 const CROWD_DOTS = 520;
 
-// Skin tone for the player figures; dark navy for socks/shorts outlines.
+// Skin tone / hair / socks for the from-behind celebration figures
+// (drawCelebrant); the on-pitch players get theirs from characters.js.
 const SKIN = '#f2c89b';
 const HAIR = '#2b2118';
 const SOCK = '#20242a';
 // Warm floodlight tint.
 const FLOOD = '255,190,80';
+
+// Visual size of one character on screen (characters.js, Fase 1.5: 80px).
+// Ring / stamina arc / name label are sized from it, not from a magic number.
+const RING_R = Math.round(VIS_H * 0.33); // gold ring around the controlled player
+const ARC_R = Math.round(VIS_H * 0.4); // stamina arc radius
+const TOP_Y = VIS_H; // head top above the feet (name label sits above it)
+// The ball grows with the players so it stays about head-sized.
+const BALL_DRAW_SCALE = 1.5;
+// Goal camera: how far it zooms onto the scorer, and how fast it gets
+// there (seconds after the goal; the staged goal shot is 0.9 s in, so it
+// catches the camera fully zoomed). The zoom is a function of the match
+// state only, so the same seed always gives the same frame.
+const GOAL_ZOOM = 1.6;
+const GOAL_ZOOM_RAMP = 0.4;
+// Full-time camera: the celebration fills more of the frame.
+const FULLTIME_ZOOM = 1.3;
+// Shooting camera (v5): a light push-in while a hard shot flies, so the
+// shot frame is a close-up on the shooter, the ball and the goal instead
+// of another full-pitch view. The zoom ramps in over the first 180px the
+// ball travels from the kick, so the staged shot frame (frozen ~170px out)
+// catches it fully zoomed. Like the goal camera it is a function of the
+// match state only, so the same seed always gives the same frame.
+const SHOT_ZOOM = 1.2;
+const SHOT_ZOOM_RAMP_DIST = 180;
+
+/** Which action pose a player is in. Pure state in, pose out, so the staged
+ *  screenshots, the game and the tests all agree. 'dive' is the keeper
+ *  saving a shot; 'kick' is the shooter while his shot flies (the renderer
+ *  draws it as the follow-through — the ball is already ~170px out by the
+ *  time the shot screenshot is taken, so a leg bent back would contradict
+ *  where the ball is); 'pass' is the passer while his pass flies;
+ *  'celebrate' is the scorer while the goal stands; 'dribble' is the ball
+ *  carrier on the move; 'idle' is a player standing still; 'run' is
+ *  everyone else. The renderer resolves 'run' into runA/runB and 'dribble'
+ *  into dribble/dribbleB (the two-frame cycles), and 'kick' into 'follow'.
+ *  There is no 'windup' pose: shooting is instant in this game, so there
+ *  is no wind-up state to draw. The kick and the pass are mutually
+ *  exclusive by construction (doShoot clears passTarget, doPass clears
+ *  shotBy), and neither survives the ball being trapped or a goal —
+ *  attachBall and onGoal both clear noTrap — so a pose never sticks past
+ *  the moment it describes. */
+export function poseFor(state, p) {
+  const ball = state.ball;
+  if (p.role === 'GK' && ball.shotBy !== null && ball.owner === null
+    && p.team === 1 - ball.shotBy && Math.hypot(p.vx, p.vy) > 60) return 'dive';
+  if (ball.owner === null && ball.noTrap === p) {
+    if (ball.shotBy !== null) return 'kick';
+    if (ball.passTarget !== null) return 'pass';
+  }
+  // Goal celebration: the scorer raises his arms while the goal stands.
+  if (state.phase === 'goal' && p === scorerOf(state)) return 'celebrate';
+  const sp = Math.hypot(p.vx, p.vy);
+  if (ball.owner === p) return sp > 0.5 ? 'dribble' : 'run';
+  if (sp > 60) return 'run';
+  if (sp < 15) return 'idle';
+  return 'run';
+}
+
+/** Where the shooting camera looks: between the ball and the goal mouth it
+ *  is heading for, so the ball, the shooter and the net are all in the
+ *  frame. Null outside a live hard shot. The focus is the midpoint of two
+ *  on-field points, so it naturally keeps the ball and the goal in frame —
+ *  no hard clamp that would push the goal off-screen (the goal camera's
+ *  window clamp does exactly that when the focus sits near an end). */
+export function shotZoomFor(state) {
+  if (state.phase !== 'play') return null;
+  const ball = state.ball;
+  if (ball.owner !== null || ball.shotBy === null || !ball.kickFrom) return null;
+  const goalX = state.attackRight[ball.shotBy] ? PITCH.x + PITCH.w : PITCH.x;
+  const goalY = PITCH.y + PITCH.h / 2;
+  const dist = Math.hypot(ball.x - ball.kickFrom.x, ball.y - ball.kickFrom.y);
+  const ramp = Math.min(1, Math.max(0, dist / SHOT_ZOOM_RAMP_DIST));
+  const z = 1 + (SHOT_ZOOM - 1) * ramp;
+  if (z <= 1.001) return null;
+  // Loose safety clamp only: the midpoint is already on the field, this
+  // just guards against a ball kicked from an extreme corner.
+  const fx = Math.min(1180, Math.max(100, (ball.x + goalX) / 2));
+  const fy = Math.min(600, Math.max(120, (ball.y + goalY) / 2));
+  return { fx, fy, z };
+}
+
+/** The player who just scored (nearest to the ball when it crossed the
+ *  line), or null outside a goal celebration. */
+function scorerOf(state) {
+  if (state.phase !== 'goal' || !state.banner) return null;
+  const team = state.banner.team;
+  const list = state.scorers[team] || [];
+  const last = list[list.length - 1];
+  if (!last) return null;
+  return state.teams[team].find((p) => p.name === last.name) || null;
+}
+
+/** Where the goal camera looks: between the scorer and the goal mouth he
+ *  attacked, so the net, the scorer and the ball are all in the frame —
+ *  clamped so the zoomed window stays on the field. Null outside a goal
+ *  celebration. */
+export function goalZoomFor(state) {
+  if (state.phase !== 'goal' || !state.banner) return null;
+  const team = state.banner.team;
+  const scorer = scorerOf(state);
+  // The goal mouth the scoring team attacked.
+  const goalX = state.attackRight[team] ? PITCH.x + PITCH.w : PITCH.x;
+  const goalY = PITCH.y + PITCH.h / 2;
+  let fx = FIELD.width / 2;
+  let fy = FIELD.height / 2;
+  if (scorer) {
+    fx = (scorer.x + goalX) / 2;
+    fy = (scorer.y + goalY) / 2;
+  }
+  const elapsed = CELEBRATION_SECONDS - (state.phaseTimer || 0);
+  const ramp = Math.min(1, Math.max(0, elapsed / GOAL_ZOOM_RAMP));
+  const z = 1 + (GOAL_ZOOM - 1) * ramp;
+  // Keep the zoomed window (1280/z wide, 720/z tall) on the field.
+  const hw = FIELD.width / (2 * z);
+  const hh = FIELD.height / (2 * z);
+  fx = Math.min(FIELD.width - hw, Math.max(hw, fx));
+  fy = Math.min(FIELD.height - hh, Math.max(hh, fy));
+  return { fx, fy, z };
+}
+
+/** Full-time camera: centred on the celebration row at the bottom. */
+export function fulltimeZoomFor() {
+  return { fx: FIELD.width / 2, fy: 640, z: FULLTIME_ZOOM };
+}
 
 function clockText(state) {
   const total = Math.floor(state.clock);
@@ -58,8 +183,13 @@ function staminaColor(v) {
   return v > 50 ? '#7bd88f' : v > 25 ? '#f5c518' : '#e63946';
 }
 
-export function createRenderer(canvas) {
+export function createRenderer(canvas, assets) {
   const context = canvas.getContext('2d');
+  // Character assets (SVG parts per club + sprite head), loaded once by
+  // main.js before the game starts. drawPlayers reads them through this
+  // closure; when assets is null (tests that build a renderer directly)
+  // the characters fall back to the SVG head.
+  const charAssets = assets || { parts: [], headImg: null };
   const view = { scale: 1, x: 0, y: 0 };
   const fonts = new Map();
   // The crowd never moves seats: one seeded layout for the whole visit.
@@ -135,6 +265,77 @@ export function createRenderer(canvas) {
     });
   }
 
+  // Stadium stands (v3): dense tiered rows of seated crowd, like the
+  // target mockup's packed stands — not just scattered dots. Seeded, so
+  // the same crowd sits in the same seats every frame. Rows are drawn
+  // before the HUD/panels, which cover them where they sit.
+  const standRows = [];
+  const rowRnd = createRandom(20261211);
+  const ROW_COLORS = ['#f5c518', '#e63946', '#f1faee', '#4361ee', '#2a9d8f', '#ff7b00', '#8338ec', '#ff70a6'];
+  for (const y of [8, 24, 40, 54]) {
+    for (let x = 8; x <= 1272; x += 9) {
+      standRows.push({ x, y: y + (rowRnd() - 0.5) * 2, color: ROW_COLORS[Math.floor(rowRnd() * ROW_COLORS.length)] });
+    }
+  }
+  for (const y of [646, 662]) {
+    for (let x = 8; x <= 1272; x += 9) {
+      standRows.push({ x, y: y + (rowRnd() - 0.5) * 2, color: ROW_COLORS[Math.floor(rowRnd() * ROW_COLORS.length)] });
+    }
+  }
+  // Side stands (v5): the stadium wraps around the pitch, not just top
+  // and bottom. Columns stay clear of the goal nets (left net ends at
+  // x=54, right net starts at x=1226), so no seat ever sits behind a net.
+  for (const x of [10, 19, 28, 37, 46]) {
+    for (let y = 104; y <= 616; y += 9) {
+      standRows.push({ x: x + (rowRnd() - 0.5) * 2, y, color: ROW_COLORS[Math.floor(rowRnd() * ROW_COLORS.length)] });
+    }
+  }
+  for (const x of [1234, 1243, 1252, 1261, 1270]) {
+    for (let y = 104; y <= 616; y += 9) {
+      standRows.push({ x: x + (rowRnd() - 0.5) * 2, y, color: ROW_COLORS[Math.floor(rowRnd() * ROW_COLORS.length)] });
+    }
+  }
+
+  // Goal crowd frame (v5): a screen-space crowd that stays visible during
+  // the goal zoom, when the world-space stands sit outside the zoomed
+  // window and the goal frame would otherwise be bare green pitch plus
+  // confetti. Drawn after the zoom is restored, before the HUD, so the
+  // scoreboard and bottom panels cover it where they sit. Two rows top
+  // and bottom, one column each side — a frame around the action, never
+  // over it.
+  const goalCrowd = [];
+  const goalCrowdRnd = createRandom(20261213);
+  for (const y of [8, 20]) {
+    for (let x = 8; x <= 1272; x += 9) {
+      goalCrowd.push({ x, y: y + (goalCrowdRnd() - 0.5) * 2, color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
+    }
+  }
+  for (const y of [700, 712]) {
+    for (let x = 8; x <= 1272; x += 9) {
+      goalCrowd.push({ x, y: y + (goalCrowdRnd() - 0.5) * 2, color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
+    }
+  }
+  for (const x of [8, 1266]) {
+    for (let y = 100; y <= 620; y += 12) {
+      goalCrowd.push({ x: x + (goalCrowdRnd() - 0.5) * 2, y, color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
+    }
+  }
+
+  // Celebration confetti (v3): a fixed scatter of coloured paper around
+  // the full-time celebration, so the staged full-time shot always catches
+  // the party. Seeded and static — no timers, no extra state.
+  const partyConfetti = [];
+  const partyRnd = createRandom(20261212);
+  for (let i = 0; i < 60; i += 1) {
+    partyConfetti.push({
+      x: 380 + partyRnd() * 520,
+      y: 560 + partyRnd() * 150,
+      size: 4 + partyRnd() * 5,
+      color: ROW_COLORS[Math.floor(partyRnd() * ROW_COLORS.length)],
+      rot: partyRnd() * Math.PI,
+    });
+  }
+
   function resize() {
     const ratio = window.devicePixelRatio || 1;
     const width = Math.round(window.innerWidth * ratio);
@@ -186,6 +387,17 @@ export function createRenderer(canvas) {
     context.fillRect(0, 0, FIELD.width, PITCH.y - 8);
     context.fillStyle = PALETTE.standBottom;
     context.fillRect(0, PITCH.y + PITCH.h + 8, FIELD.width, FIELD.height - (PITCH.y + PITCH.h + 8));
+    // Side stands (v5): the two side bands complete the frame around the
+    // pitch, joining the top and bottom bands. They end exactly at the
+    // pitch edges, so no stand ever covers the grass.
+    context.fillStyle = PALETTE.standTop;
+    context.fillRect(0, PITCH.y - 8, PITCH.x, PITCH.h + 16);
+    context.fillRect(PITCH.x + PITCH.w, PITCH.y - 8, FIELD.width - (PITCH.x + PITCH.w), PITCH.h + 16);
+    // Tiered crowd rows: the packed stands (v3).
+    for (const seat of standRows) {
+      context.fillStyle = seat.color;
+      context.fillRect(seat.x, seat.y, 5, 7);
+    }
     // Confetti fringe along the extreme edges.
     for (const dot of fringe) {
       context.fillStyle = dot.color;
@@ -228,6 +440,16 @@ export function createRenderer(canvas) {
       context.restore();
     }
     context.globalAlpha = 1;
+  }
+
+  /** The goal crowd frame (v5): screen-space seats that stay visible
+   *  during the goal zoom. Called after the zoom is restored and before
+   *  the scoreboard, so the HUD covers it where it sits. */
+  function drawGoalCrowd() {
+    for (const seat of goalCrowd) {
+      context.fillStyle = seat.color;
+      context.fillRect(seat.x, seat.y, 5, 7);
+    }
   }
 
   /** Warm floodlight glow from the four corners, strongest at the top. */
@@ -348,208 +570,84 @@ export function createRenderer(canvas) {
     }
   }
 
-  /**
-   * One player as a small 2D figure: shadow, running legs, swinging arms,
-   * jersey torso, shorts, head with hair, shirt number. `time` drives the
-   * run cycle; in a staged screenshot time is 0, so each player freezes
-   * mid-stride at a phase set by his shirt number.
-   */
-  function drawPlayerSprite(p, kit, trim, time, diving, ball) {
-    const speed = Math.hypot(p.vx, p.vy);
-    const run = Math.min(1, speed / 180);
-    const phase = (time || 0) * 11 + p.number * 1.7 + p.team * 3.1;
-    const swing = Math.sin(phase) * run;
-    const numColor = numberColor(kit);
-
-    if (diving) {
-      // Horizontal dive: the body lies along the line to the ball, head
-      // toward it, both arms reaching for it, gloves on.
-      const angle = Math.atan2(ball.y - p.y, ball.x - p.x);
-      context.save();
-      // Shadow on the grass, stretched along the dive.
-      context.fillStyle = 'rgba(0,0,0,0.3)';
-      context.beginPath();
-      context.ellipse(p.x + 3, p.y + 6, 16, 5, angle, 0, Math.PI * 2);
-      context.fill();
-      context.translate(p.x, p.y);
-      context.rotate(angle + Math.PI / 2);
-      // Legs trailing behind (local +y points away from the ball).
-      context.strokeStyle = SOCK;
-      context.lineWidth = 3.5;
-      context.lineCap = 'round';
-      context.beginPath();
-      context.moveTo(-3, 3);
-      context.lineTo(-6, 14);
-      context.stroke();
-      context.beginPath();
-      context.moveTo(3, 3);
-      context.lineTo(5, 14);
-      context.stroke();
-      // Arms both reaching forward, toward the ball (local -y).
-      context.strokeStyle = kit;
-      context.lineWidth = 3;
-      context.beginPath();
-      context.moveTo(-6, -6);
-      context.lineTo(-10, -19);
-      context.stroke();
-      context.beginPath();
-      context.moveTo(6, -6);
-      context.lineTo(10, -19);
-      context.stroke();
-      // Gloves.
-      context.fillStyle = '#ffffff';
-      context.beginPath();
-      context.arc(-10, -20, 3, 0, Math.PI * 2);
-      context.fill();
-      context.beginPath();
-      context.arc(10, -20, 3, 0, Math.PI * 2);
-      context.fill();
-      // Torso and shorts.
-      context.fillStyle = kit;
-      context.strokeStyle = trim;
-      context.lineWidth = 1.5;
-      context.beginPath();
-      context.roundRect(-6.5, -9, 13, 13, 6);
-      context.fill();
-      context.stroke();
-      context.fillStyle = trim;
-      context.beginPath();
-      context.roundRect(-5, 3, 10, 5, 2);
-      context.fill();
-      // Head, hair, keeper headband.
-      context.fillStyle = SKIN;
-      context.beginPath();
-      context.arc(0, -13, 5, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = HAIR;
-      context.beginPath();
-      context.arc(0, -14, 5, Math.PI, Math.PI * 2);
-      context.fill();
-      context.strokeStyle = '#ffffff';
-      context.lineWidth = 2;
-      context.beginPath();
-      context.moveTo(-5, -14);
-      context.lineTo(5, -14);
-      context.stroke();
-      // Number on the torso.
-      context.fillStyle = numColor;
-      context.font = `bold 11px ${FONT}`;
-      context.textAlign = 'center';
-      context.textBaseline = 'middle';
-      context.fillText(String(p.number), 0, -2);
-      context.restore();
-      return;
-    }
-
-    // Shadow.
-    context.fillStyle = 'rgba(0,0,0,0.3)';
-    context.beginPath();
-    context.ellipse(p.x + 3, p.y + 7, 12, 5, 0, 0, Math.PI * 2);
-    context.fill();
-    // Legs, swinging with the run cycle.
-    context.strokeStyle = SOCK;
-    context.lineWidth = 3.5;
-    context.lineCap = 'round';
-    context.beginPath();
-    context.moveTo(p.x - 3, p.y + 3);
-    context.lineTo(p.x - 4 - swing * 4, p.y + 13);
-    context.stroke();
-    context.beginPath();
-    context.moveTo(p.x + 3, p.y + 3);
-    context.lineTo(p.x + 4 + swing * 4, p.y + 13);
-    context.stroke();
-    // Arms, swinging opposite the legs.
-    context.strokeStyle = kit;
-    context.lineWidth = 3;
-    context.beginPath();
-    context.moveTo(p.x - 6, p.y - 6);
-    context.lineTo(p.x - 9 + swing * 3, p.y + 2);
-    context.stroke();
-    context.beginPath();
-    context.moveTo(p.x + 6, p.y - 6);
-    context.lineTo(p.x + 9 - swing * 3, p.y + 2);
-    context.stroke();
-    // Torso (jersey) and shorts.
-    context.fillStyle = kit;
-    context.strokeStyle = trim;
-    context.lineWidth = 1.5;
-    context.beginPath();
-    context.roundRect(p.x - 6.5, p.y - 9, 13, 13, 6);
-    context.fill();
-    context.stroke();
-    context.fillStyle = trim;
-    context.beginPath();
-    context.roundRect(p.x - 5, p.y + 3, 10, 5, 2);
-    context.fill();
-    // Head and hair.
-    context.fillStyle = SKIN;
-    context.beginPath();
-    context.arc(p.x, p.y - 13, 5, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = HAIR;
-    context.beginPath();
-    context.arc(p.x, p.y - 14, 5, Math.PI, Math.PI * 2);
-    context.fill();
-    // Keepers wear a white headband.
-    if (p.role === 'GK') {
-      context.strokeStyle = '#ffffff';
-      context.lineWidth = 2;
-      context.beginPath();
-      context.moveTo(p.x - 5, p.y - 14);
-      context.lineTo(p.x + 5, p.y - 14);
-      context.stroke();
-    }
-    // Shirt number on the torso.
-    context.fillStyle = numColor;
-    context.font = `bold 11px ${FONT}`;
-    context.textAlign = 'center';
-    context.textBaseline = 'middle';
-    context.fillText(String(p.number), p.x, p.y - 2);
-  }
-
+  // Players, drawn with the C — Hybrid character system (characters.js):
+  // a detailed sprite head + a procedural SVG body, 80px tall (Fase 1.5).
+  // The picture is bigger than the collision radius (15) — only the
+  // drawing grows, so the game plays exactly as before. Painter's order:
+  // a player lower on the screen draws in front, so two big figures
+  // standing close read as one in front of the other instead of a smear.
+  // The run cycle alternates runA/runB (and dribble/dribbleB) by a phase
+  // set by time + shirt number, so each player freezes mid-stride at a
+  // different point in a staged screenshot. 'kick' is drawn as 'follow'
+  // (the follow-through — see poseFor). A diving keeper is rotated to lie
+  // along the line to the ball.
   function drawPlayers(state, time) {
     const ball = state.ball;
-    for (let t = 0; t < 2; t += 1) {
-      const club = CLUBS[t === 0 ? state.homeClub : state.awayClub];
-      for (const p of state.teams[t]) {
-        const kit = club.home;
-        const trim = club.accent;
-        // Controlled player: gold ring, name above, and a small arrow.
-        if (state.controlled === p) {
-          context.strokeStyle = PALETTE.gold;
-          context.lineWidth = 3;
-          context.beginPath();
-          context.arc(p.x, p.y, PLAYER.radius + 6, 0, Math.PI * 2);
-          context.stroke();
-          text(shortName(p).split(' ')[1] || shortName(p), p.x, p.y - PLAYER.radius - 28, 12, '#ffffff', 'center', 'bold');
+    const all = [];
+    for (let t = 0; t < 2; t += 1) for (const p of state.teams[t]) all.push(p);
+    all.sort((a, b) => a.y - b.y);
+    // The scorer, so the goal celebration can name its hero.
+    const scorer = scorerOf(state);
+    for (const p of all) {
+      const clubIndex = p.team === 0 ? state.homeClub : state.awayClub;
+      // Controlled player: gold ring, name above, and a small arrow. During
+      // a goal celebration the scorer owns the moment, so the controlled
+      // player's name and arrow step aside for the scorer's name (the ring
+      // and stamina arc stay, so you can still find yourself).
+      const goalPhase = state.phase === 'goal';
+      if (state.controlled === p) {
+        context.strokeStyle = PALETTE.gold;
+        context.lineWidth = 3;
+        context.beginPath();
+        context.arc(p.x, p.y, RING_R, 0, Math.PI * 2);
+        context.stroke();
+        if (!goalPhase) {
+          text(shortName(p).split(' ')[1] || shortName(p), p.x, p.y - TOP_Y - 16, 12, '#ffffff', 'center', 'bold');
           context.fillStyle = PALETTE.gold;
           context.beginPath();
-          context.moveTo(p.x, p.y - PLAYER.radius - 14);
-          context.lineTo(p.x - 6, p.y - PLAYER.radius - 24);
-          context.lineTo(p.x + 6, p.y - PLAYER.radius - 24);
+          context.moveTo(p.x, p.y - TOP_Y - 4);
+          context.lineTo(p.x - 6, p.y - TOP_Y - 14);
+          context.lineTo(p.x + 6, p.y - TOP_Y - 14);
           context.closePath();
           context.fill();
         }
-        // The defending keeper dives on an incoming shot: fast, moving,
-        // and the ball is a live shot heading for his goal.
-        const diving = p.role === 'GK' && ball.shotBy !== null && ball.owner === null
-          && p.team === 1 - ball.shotBy && Math.hypot(p.vx, p.vy) > 60;
-        drawPlayerSprite(p, kit, trim, time, diving, ball);
-        // Tired legs: a thin stamina arc under the controlled player.
-        if (state.controlled === p) {
-          context.strokeStyle = 'rgba(0,0,0,0.45)';
-          context.lineWidth = 4;
-          context.beginPath();
-          context.arc(p.x, p.y, PLAYER.radius + 11, 0, Math.PI * 2);
-          context.stroke();
-          context.strokeStyle = staminaColor(p.stamina);
-          context.beginPath();
-          context.arc(p.x, p.y, PLAYER.radius + 11, -Math.PI / 2, -Math.PI / 2 + (p.stamina / 100) * Math.PI * 2);
-          context.stroke();
-        }
+      }
+      // The scorer's name in gold during the celebration — the hero of the
+      // moment. The controlled player's own name steps aside during a goal
+      // (above), so the two labels never collide.
+      if (scorer === p) {
+        text(shortName(p).split(' ')[1] || shortName(p), p.x, p.y - TOP_Y - 16, 12, PALETTE.gold, 'center', 'bold');
+      }
+      // Action pose: poseFor is the single source of truth, shared with
+      // the tests. Resolve the two-frame cycles and the kick here.
+      const pose = poseFor(state, p);
+      const phase = (time || 0) * 11 + p.number * 1.7 + p.team * 3.1;
+      let poseName = pose;
+      if (pose === 'run') poseName = Math.sin(phase) >= 0 ? 'runA' : 'runB';
+      else if (pose === 'dribble') poseName = Math.sin(phase) >= 0 ? 'dribble' : 'dribbleB';
+      else if (pose === 'kick') poseName = 'follow';
+      // A diving keeper lies along the line to the ball, head toward it.
+      let rot = 0;
+      if (pose === 'dive') rot = Math.atan2(ball.y - p.y, ball.x - p.x) + Math.PI / 2;
+      drawCharacter(context, charAssets, clubIndex, p.number, p.x, p.y, poseName, {
+        headband: p.role === 'GK',
+        rot,
+      });
+      // Tired legs: a thin stamina arc under the controlled player.
+      if (state.controlled === p) {
+        context.strokeStyle = 'rgba(0,0,0,0.45)';
+        context.lineWidth = 4;
+        context.beginPath();
+        context.arc(p.x, p.y, ARC_R, 0, Math.PI * 2);
+        context.stroke();
+        context.strokeStyle = staminaColor(p.stamina);
+        context.beginPath();
+        context.arc(p.x, p.y, ARC_R, -Math.PI / 2, -Math.PI / 2 + (p.stamina / 100) * Math.PI * 2);
+        context.stroke();
       }
     }
   }
+
 
   function drawBall(state) {
     const ball = state.ball;
@@ -564,7 +662,7 @@ export function createRenderer(canvas) {
         const alpha = hardShot ? 0.12 + (i / ball.trail.length) * 0.3 : 0.05 + (i / ball.trail.length) * 0.2;
         context.fillStyle = hardShot ? `rgba(255,140,0,${alpha})` : `rgba(255,255,255,${alpha})`;
         context.beginPath();
-        context.arc(pt.x, pt.y, BALL.radius * (0.5 + (i / ball.trail.length) * 0.5), 0, Math.PI * 2);
+        context.arc(pt.x, pt.y, BALL.radius * BALL_DRAW_SCALE * (0.5 + (i / ball.trail.length) * 0.5), 0, Math.PI * 2);
         context.fill();
       }
     }
@@ -581,9 +679,9 @@ export function createRenderer(canvas) {
       const lift = Math.min(120, dist * 0.28) + ball.z * 0.4;
       context.save();
       context.shadowColor = 'rgba(255,160,0,0.9)';
-      context.shadowBlur = 16;
+      context.shadowBlur = 22;
       context.strokeStyle = 'rgba(255,190,60,0.85)';
-      context.lineWidth = 5;
+      context.lineWidth = 7;
       context.lineCap = 'round';
       context.beginPath();
       context.moveTo(from.x, from.y);
@@ -591,7 +689,7 @@ export function createRenderer(canvas) {
       context.stroke();
       context.restore();
       context.strokeStyle = 'rgba(255,230,140,0.95)';
-      context.lineWidth = 2.5;
+      context.lineWidth = 3.5;
       context.lineCap = 'round';
       context.beginPath();
       context.moveTo(from.x, from.y);
@@ -601,11 +699,13 @@ export function createRenderer(canvas) {
     const bx = ball.x;
     const by = ball.y - ball.z;
     // Shadow stays on the grass; the ball rises above it. The ball grows a
-    // little as it climbs, so a rising shot reads at a glance.
-    const br = BALL.radius * (1 + Math.min(0.35, ball.z / 400));
+    // little as it climbs, so a rising shot reads at a glance. Drawn
+    // BALL_DRAW_SCALE times the physics radius, so it stays head-sized
+    // next to the bigger v4 sprites.
+    const br = BALL.radius * BALL_DRAW_SCALE * (1 + Math.min(0.35, ball.z / 400));
     context.fillStyle = 'rgba(0,0,0,0.35)';
     context.beginPath();
-    context.ellipse(ball.x, ball.y + 4, BALL.radius * (1 - Math.min(0.5, ball.z / 300)), BALL.radius * 0.5, 0, 0, Math.PI * 2);
+    context.ellipse(ball.x, ball.y + 4, BALL.radius * BALL_DRAW_SCALE * (1 - Math.min(0.5, ball.z / 300)), BALL.radius * BALL_DRAW_SCALE * 0.5, 0, 0, Math.PI * 2);
     context.fill();
     // Classic black-and-white panel ball.
     context.fillStyle = PALETTE.ball;
@@ -641,7 +741,7 @@ export function createRenderer(canvas) {
     const y = 10;
     context.fillStyle = PALETTE.hud;
     context.beginPath();
-    context.roundRect(x, y, w, 46, 10);
+    context.roundRect(x, y, w, 58, 10);
     context.fill();
     context.strokeStyle = 'rgba(255,255,255,0.25)';
     context.lineWidth = 1;
@@ -650,9 +750,12 @@ export function createRenderer(canvas) {
     text(`${state.score[0]}  –  ${state.score[1]}`, x + w / 2, y + 30, 22, PALETTE.hudText, 'center', 'bold');
     text(away.short, x + w - 18, y + 30, 20, away.home, 'right', 'bold');
     const clock = state.phase === 'penalties' ? 'PEN' : clockText(state);
-    text(clock, x + w / 2, y + 66, 15, PALETTE.hudMuted, 'center', 'bold');
-    if (state.cupRound) text(state.cupRound, x + w - 8, y + 66, 13, PALETTE.hudMuted, 'right');
-    text('SENJA CUP', x + 8, y + 66, 13, PALETTE.hudMuted, 'left');
+    // Sub-labels inside the panel (v5): they used to float below it, in
+    // the ad-board band, where "SENJA CUP" sat cramped against the boards
+    // and read as half-covered. On the dark panel they are unmistakable.
+    text(clock, x + w / 2, y + 52, 15, PALETTE.hudMuted, 'center', 'bold');
+    if (state.cupRound) text(state.cupRound, x + w - 8, y + 52, 13, PALETTE.hudMuted, 'right');
+    text('SENJA CUP', x + 8, y + 52, 13, PALETTE.hudMuted, 'left');
   }
 
   /** Minimap: the whole pitch shrunk to the bottom centre, with live dots. */
@@ -772,9 +875,17 @@ export function createRenderer(canvas) {
     if (!banner) return;
     const alpha = Math.min(1, banner.t);
     context.globalAlpha = alpha;
-    text(banner.text, FIELD.width / 2, 300, 84, PALETTE.banner, 'center', 'bold');
+    // Big and glowing (v3): the goal moment should hit like the target
+    // mockup's giant 3D "GOOOL!". Pulled back a little in v5 (104 -> 88)
+    // and lifted, so it no longer sits over the middle of the pitch and
+    // the sub-line no longer runs into the ball.
+    context.save();
+    context.shadowColor = 'rgba(245,197,24,0.9)';
+    context.shadowBlur = 18;
+    text(banner.text, FIELD.width / 2, 272, 88, PALETTE.banner, 'center', 'bold');
+    context.restore();
     context.globalAlpha = alpha * 0.9;
-    text(banner.sub, FIELD.width / 2, 340, 24, '#ffffff', 'center', 'bold');
+    text(banner.sub, FIELD.width / 2, 318, 24, '#ffffff', 'center', 'bold');
     context.globalAlpha = 1;
   }
 
@@ -839,15 +950,170 @@ export function createRenderer(canvas) {
     text(ui.message || 'Press Enter to play your next tie — you are Pantai Senja FC', FIELD.width / 2, 640, 20, '#ffffff', 'center', 'bold');
   }
 
+  /** The winning team's celebration at full time: up to four players, seen
+   *  from behind with arms around each other, in front of the stands, with
+   *  party confetti. Scorers celebrate first, then the man of the match,
+   *  then the first outfielders. A draw celebrates the home team. */
+  function celebrationPlayers(state) {
+    const w = state.winner === 1 ? 1 : 0;
+    const team = state.teams[w];
+    const outfield = team.filter((p) => p.role !== 'GK');
+    const picked = [];
+    const byName = new Map(team.map((p) => [p.name, p]));
+    for (const g of state.scorers[w] || []) {
+      const p = byName.get(g.name);
+      if (p && !picked.includes(p)) picked.push(p);
+    }
+    if (state.manOfMatch) {
+      const p = byName.get(state.manOfMatch.name);
+      if (p && !picked.includes(p)) picked.push(p);
+    }
+    for (const p of outfield) {
+      if (picked.length >= 4) break;
+      if (!picked.includes(p)) picked.push(p);
+    }
+    return picked.slice(0, 4);
+  }
+
+  /** One celebrating player from behind, feet at (x, groundY), drawn at
+   *  `scale` in local units (figure ~45 tall). `bounce` is a screen-space
+   *  lift; the end players raise one fist. */
+  function drawCelebrant(p, kit, trim, x, groundY, scale, bounce, raiseLeft, raiseRight) {
+    context.save();
+    context.translate(x, groundY + bounce);
+    context.scale(scale, scale);
+    const numColor = numberColor(kit);
+    // Shadow.
+    context.fillStyle = 'rgba(0,0,0,0.35)';
+    context.beginPath();
+    context.ellipse(0, 2, 14, 4, 0, 0, Math.PI * 2);
+    context.fill();
+    // Legs.
+    context.strokeStyle = SOCK;
+    context.lineWidth = 4;
+    context.lineCap = 'round';
+    context.beginPath();
+    context.moveTo(-3, -12);
+    context.lineTo(-4, -1);
+    context.stroke();
+    context.beginPath();
+    context.moveTo(3, -12);
+    context.lineTo(4, -1);
+    context.stroke();
+    // Shorts.
+    context.fillStyle = trim;
+    context.beginPath();
+    context.roundRect(-6, -18, 12, 7, 2);
+    context.fill();
+    // Torso (jersey), number on the back.
+    context.fillStyle = kit;
+    context.strokeStyle = trim;
+    context.lineWidth = 1.5;
+    context.beginPath();
+    context.roundRect(-8, -31, 16, 14, 5);
+    context.fill();
+    context.stroke();
+    context.fillStyle = numColor;
+    context.font = `bold 13px ${FONT}`;
+    context.textAlign = 'center';
+    context.textBaseline = 'middle';
+    context.fillText(String(p.number), 0, -24);
+    // Arms: out to the neighbours; the end players raise one fist.
+    context.strokeStyle = kit;
+    context.lineWidth = 4;
+    if (raiseLeft) {
+      context.beginPath();
+      context.moveTo(-8, -28);
+      context.lineTo(-14, -42);
+      context.stroke();
+      context.fillStyle = SKIN;
+      context.beginPath();
+      context.arc(-14, -43, 3.5, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.beginPath();
+      context.moveTo(-8, -28);
+      context.lineTo(-20, -25);
+      context.stroke();
+    }
+    if (raiseRight) {
+      context.beginPath();
+      context.moveTo(8, -28);
+      context.lineTo(14, -42);
+      context.stroke();
+      context.fillStyle = SKIN;
+      context.beginPath();
+      context.arc(14, -43, 3.5, 0, Math.PI * 2);
+      context.fill();
+    } else {
+      context.beginPath();
+      context.moveTo(8, -28);
+      context.lineTo(20, -25);
+      context.stroke();
+    }
+    // Head from behind: mostly hair, with a tuft.
+    context.fillStyle = HAIR;
+    context.beginPath();
+    context.arc(0, -37, 9, 0, Math.PI * 2);
+    context.fill();
+    context.beginPath();
+    context.arc(2, -45, 2.5, 0, Math.PI * 2);
+    context.fill();
+    context.restore();
+  }
+
+  function drawCelebration(state) {
+    const players = celebrationPlayers(state);
+    if (players.length === 0) return;
+    const club = CLUBS[state.winner === 1 ? state.awayClub : state.homeClub];
+    const n = players.length;
+    // Bigger figures (v4): scale 2.0 on top of the ~45-tall figure, wider
+    // spacing so the raised fists do not touch, feet lifted off the very
+    // bottom edge so the full-time zoom does not cut them off.
+    const spacing = 110;
+    const x0 = FIELD.width / 2 - ((n - 1) * spacing) / 2;
+    players.forEach((p, i) => {
+      const bounce = i % 2 === 0 ? -3 : -8;
+      drawCelebrant(p, club.home, club.accent, x0 + i * spacing, 690, 2.0, bounce, i === 0, i === n - 1);
+    });
+    // Party confetti around the celebration.
+    for (const piece of partyConfetti) {
+      context.save();
+      context.translate(piece.x, piece.y);
+      context.rotate(piece.rot);
+      context.fillStyle = piece.color;
+      context.fillRect(-piece.size / 2, -piece.size / 2, piece.size, piece.size);
+      context.restore();
+    }
+  }
+
   function drawFulltime(state, ui) {
+    // Full-time camera (v4): the world zooms onto the celebration row, so
+    // the winners read as big figures like the target mockup's full-time
+    // panel. The scoreboard, dim and stats panel are drawn after, without
+    // the zoom, so they stay readable and never get cut off.
+    const zoom = fulltimeZoomFor();
+    context.save();
+    context.translate(zoom.fx, zoom.fy);
+    context.scale(zoom.z, zoom.z);
+    context.translate(-zoom.fx, -zoom.fy);
     drawStands(state, ui.time);
     drawFloodlight();
     drawPitch();
     drawAdBoards();
     drawGoals();
+    context.restore();
     drawScoreboard(state);
     context.fillStyle = 'rgba(6,14,9,0.62)';
     context.fillRect(0, 0, FIELD.width, FIELD.height);
+    // The winners celebrate below the stats panel (v3), inside the zoom
+    // so they are big (v4).
+    context.save();
+    context.translate(zoom.fx, zoom.fy);
+    context.scale(zoom.z, zoom.z);
+    context.translate(-zoom.fx, -zoom.fy);
+    drawCelebration(state);
+    context.restore();
     const home = CLUBS[state.homeClub];
     const away = CLUBS[state.awayClub];
     const result = state.winner === 0 ? `${home.name} WIN` : state.winner === 1 ? `${away.name} WIN` : 'DRAW';
@@ -913,6 +1179,24 @@ export function createRenderer(canvas) {
     context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
     if (ui.screen === SCREEN_TITLE) { drawTitle(state, ui); return; }
     if (ui.screen === SCREEN_CUP) { drawCup(state, ui); return; }
+    // Goal camera (v4): during a goal celebration the world zooms onto the
+    // scorer — a cinematic close-up like the target mockup's goal panel.
+    // Shooting camera (v5): while a hard shot flies, a lighter zoom
+    // follows the ball to the goal. The goal zoom takes precedence, though
+    // the two never overlap (goal is phase 'goal', shooting is 'play').
+    // The HUD (scoreboard, minimap, panels, banner) is drawn after, without
+    // the zoom, so it is never cut off. The confetti rides inside the zoom
+    // so it stays over the action instead of drifting over the backdrop.
+    // The screen-space crowd frame (v5) is drawn after the zoom is
+    // restored, so the goal moment keeps its stadium around it.
+    const zoom = goalZoomFor(state) || shotZoomFor(state);
+    const zoomed = zoom !== null && zoom.z > 1.001;
+    if (zoomed) {
+      context.save();
+      context.translate(zoom.fx, zoom.fy);
+      context.scale(zoom.z, zoom.z);
+      context.translate(-zoom.fx, -zoom.fy);
+    }
     drawStands(state, ui.time);
     drawFloodlight();
     drawPitch();
@@ -920,12 +1204,14 @@ export function createRenderer(canvas) {
     drawGoals();
     drawPlayers(state, ui.time);
     drawBall(state);
+    if (state.phase === 'goal') drawConfetti(state);
+    if (zoomed) context.restore();
+    if (zoomed && state.phase === 'goal') drawGoalCrowd();
     drawScoreboard(state);
     if (ui.screen === SCREEN_PLAY || ui.screen === SCREEN_PAUSED) {
       drawMinimap(state);
       drawPlayerPanels(state);
     }
-    if (state.phase === 'goal') drawConfetti(state);
     if (state.banner) drawBanner(state);
     if (ui.screen === SCREEN_PAUSED) {
       context.fillStyle = 'rgba(6,14,9,0.55)';

@@ -12,7 +12,9 @@ import { createRandom, shuffle } from './random.js';
 import { createAudio } from './audio.js';
 import { ACTION_CONFIRM, ACTION_PASS, ACTION_PAUSE, ACTION_SHOOT, ACTION_SWITCH, createInput } from './input.js';
 import { EVENT_FULLTIME, EVENT_GOAL, EVENT_HALF, EVENT_PASS, EVENT_SAVE, EVENT_SHOT, EVENT_WHISTLE, createMatch } from './match.js';
-import { SCREEN_CUP, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, createRenderer } from './render.js';
+import { SCREEN_CUP, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, createRenderer, fulltimeZoomFor, goalZoomFor, poseFor, shotZoomFor } from './render.js';
+import { CHAR_SCALE, POSES, VIS_H, drawCharacter, loadCharacterAssets } from './characters.js';
+import { PLAYER } from './config.js';
 import { stageShot } from './shots.js';
 
 const MAX_FRAME = 0.25;
@@ -27,7 +29,13 @@ const canvas = document.getElementById('game');
 const status = document.getElementById('status');
 const audio = createAudio();
 const input = createInput(canvas);
-const renderer = createRenderer(canvas);
+// The renderer and the character assets are created by boot() (below): the
+// game waits for the character assets (sprite head + SVG parts) before it
+// draws anything, so a staged screenshot never catches a half-loaded
+// character. When the head PNG cannot be loaded the renderer falls back
+// to the SVG head — the game still works, only the face is simpler.
+let renderer = null;
+let charAssets = null;
 
 function readBest() {
   try {
@@ -208,6 +216,183 @@ function runSelftest() {
     ok('v2 red kit present', red > 30);
     ok('v2 player panel present', panelDark > 3000 && panelBright > 20);
     ok('v2 minimap present', mapDark > 2000);
+
+    // 9. The v3 visual overhaul: chibi heads (more skin), packed stadium
+    // rows, a full-time celebration, and a bigger GOOOL!. Same loose pixel
+    // smoke checks as v2 — the real check is the screenshots.
+    const shot3 = stageShot('shot', 1);
+    renderer.draw(shot3.match.state, ui8);
+    const skin = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 220 && g > 170 && g < 220 && b > 130 && b < 180);
+    ok('v3 chibi skin present', skin > 100);
+    const stand = countIn(0, 0, 400, 50, (r, g, b) => !(r < 40 && g < 60 && b < 50));
+    ok('v3 stadium rows present', stand > 200);
+    const full3 = stageShot('fulltime', 1);
+    renderer.draw(full3.match.state, { ...ui8, screen: SCREEN_OVER });
+    // One winner's torso (red kit, full brightness) in the celebration row.
+    // The v4 celebration is bigger and zoomed, so the region moved from the
+    // v3 spot (580, 640) to the second celebrant's torso.
+    const celeb = countIn(540, 630, 90, 40, (r, g, b) => (r > 200 && g > 160 && b < 80) || (r > 170 && g < 110 && b < 110));
+    ok('v3 celebration draws (fulltime)', celeb > 150);
+    const goal3 = stageShot('goal', 1);
+    renderer.draw(goal3.match.state, ui8);
+    const bigGool = countIn(200, 180, 880, 160, (r, g, b) => r > 200 && g > 160 && b < 120);
+    ok('v3 big GOOOL present', bigGool > 300);
+
+    // 10. The v4 visual overhaul: bigger sprites (picture 2x, physics
+    // unchanged) and the goal/full-time camera zoom. Same loose pixel
+    // smoke checks as v2/v3 — the real check is the screenshots.
+    const goal4 = stageShot('goal', 1);
+    const gz = goalZoomFor(goal4.match.state);
+    ok('v4 goal zoom active (1.6x on scorer)', gz !== null && gz.z > 1.4 && gz.fx >= 0 && gz.fx <= 1280 && gz.fy >= 0 && gz.fy <= 720);
+    const fz = fulltimeZoomFor();
+    ok('v4 fulltime zoom active (1.3x on celebration)', fz !== null && fz.z > 1.2 && fz.fx === 640 && fz.fy === 640);
+    renderer.draw(goal4.match.state, ui8);
+    const goalSkin = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 220 && g > 170 && g < 220 && b > 130 && b < 180);
+    ok('v4 goal zoom shows big players (skin)', goalSkin > 150);
+    const shot4 = stageShot('shot', 1);
+    renderer.draw(shot4.match.state, ui8);
+    const skin4 = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 220 && g > 170 && g < 220 && b > 130 && b < 180);
+    ok('v4 big sprites (skin)', skin4 > 200);
+    let drew4 = true;
+    for (const name of ['cover', 'shot', 'goal', 'fulltime']) {
+      try {
+        const staged = stageShot(name, 1);
+        renderer.draw(staged.match.state, { ...ui8, screen: staged.screen });
+      } catch { drew4 = false; }
+    }
+    ok('v4 scenes draw (cover/shot/goal/fulltime)', drew4);
+
+    // 11. The v5 visual overhaul: faces + KICK/PASS poses, stands around
+    // the pitch + a crowd frame during the goal zoom, and the shooting
+    // camera. Same loose pixel smoke checks as v2–v4 — the real check is
+    // the screenshots.
+    const m8 = createMatch({ rnd: createRandom(8), homeClub: 0, awayClub: 1, difficulty: DIFFICULTIES[1], formationId: '2-1-1', mode: 'quick' });
+    const shooter8 = m8.state.teams[0][4];
+    shooter8.x = 1020; shooter8.y = 360;
+    m8.state.ball.owner = shooter8;
+    m8.state.ball.x = shooter8.x + 17; m8.state.ball.y = shooter8.y;
+    ok('v5 pose run (ball owned)', poseFor(m8.state, shooter8) === 'run');
+    m8.doShoot(shooter8, 0.9, null);
+    ok('v5 pose kick (shot in flight)', poseFor(m8.state, shooter8) === 'kick');
+    // A teammate not involved in the shot is 'run' or 'idle' (never kick /
+    // pass / dive). He is standing still at this instant — no steps have
+    // run yet — so 'idle' is the correct pose for him here.
+    ok('v5 pose run/idle for a teammate during a shot', ['run', 'idle'].includes(poseFor(m8.state, m8.state.teams[0][3])));
+    // The KICK pose reads as a kick: the follow-through silhouette (arms
+    // flung wide + leg out) is wider than the idle silhouette. Rendered on
+    // an offscreen canvas so the test does not depend on match state or on
+    // the ball covering the foot right after the kick. (An earlier version
+    // of this test counted dark pixels in a fixed box beside the shooter;
+    // that box is wrong for the hybrid character — the follow-through foot
+    // lands close to the ball, which covers it in the frozen post-kick
+    // frame, while the staged shot frame shows it clearly.)
+    const off = document.createElement('canvas');
+    off.width = 200; off.height = 120;
+    const octx = off.getContext('2d');
+    const silhouetteWidth = (poseName) => {
+      octx.fillStyle = '#2f7d32'; octx.fillRect(0, 0, 200, 120);
+      drawCharacter(octx, charAssets, 0, 10, 100, 100, poseName, {});
+      const d = octx.getImageData(0, 0, 200, 120).data;
+      let minX = 200, maxX = 0;
+      for (let y = 0; y < 120; y += 1) for (let x = 0; x < 200; x += 1) {
+        const i = (y * 200 + x) * 4;
+        const r = d[i], g = d[i + 1], b = d[i + 2];
+        if (!(r > 30 && r < 70 && g > 100 && g < 150 && b > 30 && b < 70)) {
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+        }
+      }
+      return maxX - minX;
+    };
+    ok('v5 KICK pose silhouette wider than idle', silhouetteWidth('follow') > silhouetteWidth('idle') + 4);
+    const m9 = createMatch({ rnd: createRandom(9), homeClub: 0, awayClub: 1, difficulty: DIFFICULTIES[1], formationId: '2-1-1', mode: 'quick' });
+    const passer9 = m9.state.ball.owner;
+    m9.doPass(passer9, null);
+    ok('v5 pose pass (pass in flight)', poseFor(m9.state, passer9) === 'pass');
+    let passSettledRun = false;
+    for (let i = 0; i < 240; i += 1) {
+      m9.step(STEP, { dx: 0, dy: 0 });
+      // The pass pose must not stick once the ball is trapped: the passer
+      // is back to 'run' (or 'idle' if he is standing still at that
+      // instant — he has barely started moving after the pass).
+      if (m9.state.ball.owner) { passSettledRun = ['run', 'idle'].includes(poseFor(m9.state, passer9)); break; }
+    }
+    ok('v5 pose run/idle after the pass is trapped', passSettledRun);
+    // Faces: dark eyes + mouth on the controlled player's head in the
+    // cover scene. The head now sits 80px tall (Fase 2 hybrid character),
+    // so the face is around y-62, not y-24 as in the v5 primitive figure.
+    // The box sits below the hairline, so hair cannot fake it; the ring,
+    // name and ball all sit outside it.
+    const cover5 = stageShot('cover', 1);
+    renderer.draw(cover5.match.state, ui8);
+    const ctrl5 = cover5.match.state.controlled;
+    const face = countIn(ctrl5.x - 10, ctrl5.y - 70, 20, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
+    ok('v5 face drawn (eyes + mouth)', face >= 3);
+    // Side stands: the left strip is packed seats now, not bare backdrop.
+    const sideStand = countIn(8, 150, 44, 450, (r, g, b) => r > 80 || g > 80 || b > 80);
+    ok('v5 side stands present', sideStand > 200);
+    // Goal crowd: during the goal zoom the top strip still shows a crowd
+    // (colourful, not pitch-green), where v4 had only green + confetti.
+    const goal5 = stageShot('goal', 1);
+    renderer.draw(goal5.match.state, ui8);
+    const goalCrowdN = countIn(100, 4, 200, 20, (r, g, b) => (r > 60 || g > 60 || b > 60) && !(g > r + 40 && g > b + 40));
+    ok('v5 crowd frame visible during goal zoom', goalCrowdN > 50);
+    // Shooting camera: the staged shot is caught fully zoomed, and the
+    // ball and the attacked goal both sit inside the zoomed window.
+    const shot5 = stageShot('shot', 1);
+    const sz = shotZoomFor(shot5.match.state);
+    ok('v5 shooting camera active (1.2x)', sz !== null && sz.z > 1.1);
+    if (sz) {
+      const lx = sz.fx - sz.fx / sz.z;
+      const rx = sz.fx + (1280 - sz.fx) / sz.z;
+      const ly = sz.fy - sz.fy / sz.z;
+      const ry = sz.fy + (720 - sz.fy) / sz.z;
+      const b5 = shot5.match.state.ball;
+      const gx = shot5.match.state.attackRight[b5.shotBy] ? 1200 : 80;
+      ok('v5 shooting camera keeps ball + goal in frame', b5.x >= lx && b5.x <= rx && b5.y >= ly && b5.y <= ry && gx >= lx && gx <= rx && 360 >= ly && 360 <= ry);
+    } else {
+      ok('v5 shooting camera keeps ball + goal in frame', false);
+    }
+    renderer.draw(shot5.match.state, ui8);
+    const skin5 = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 220 && g > 170 && g < 220 && b > 130 && b < 180);
+    ok('v5 shot scene still shows big sprites (skin)', skin5 > 200);
+
+    // 12. The v5-premium hybrid character system (Fase 2): sprite head +
+    // procedural SVG body, 80px visual, collision radius untouched.
+    ok('premium assets loaded (8 clubs)', charAssets !== null && charAssets.parts.length === 8
+      && charAssets.parts.every((p) => p !== null && p.torso10 !== null));
+    ok('premium sprite head loaded', charAssets !== null && charAssets.headImg !== null);
+    ok('premium visual height 80px', VIS_H === 80 && Math.abs(CHAR_SCALE - 80 / 75) < 0.001);
+    ok('premium collision radius still 15', PLAYER.radius === 15);
+    ok('premium poses exist (idle/run/dribble/shoot/follow/pass/dive/celebrate)',
+      ['idle', 'runA', 'runB', 'dribble', 'dribbleB', 'shoot', 'follow', 'pass', 'dive', 'celebrate']
+        .every((k) => Object.prototype.hasOwnProperty.call(POSES, k)));
+    const m12 = createMatch({ rnd: createRandom(12), homeClub: 0, awayClub: 1, difficulty: DIFFICULTIES[1], formationId: '2-1-1', mode: 'quick' });
+    const idle12 = m12.state.teams[0][1];
+    idle12.vx = 0; idle12.vy = 0;
+    ok('premium pose idle (standing, no ball)', poseFor(m12.state, idle12) === 'idle');
+    const drib12 = m12.state.ball.owner;
+    drib12.vx = 120; drib12.vy = 0;
+    ok('premium pose dribble (ball owner on the move)', poseFor(m12.state, drib12) === 'dribble');
+    const goal12 = stageShot('goal', 1);
+    const scorer12 = goal12.match.state.teams[goal12.match.state.banner.team]
+      .find((p) => p.name === goal12.match.state.scorers[goal12.match.state.banner.team].slice(-1)[0].name);
+    ok('premium pose celebrate (scorer during goal)', scorer12 !== undefined && poseFor(goal12.match.state, scorer12) === 'celebrate');
+    // The four staged scenes still draw with the new characters, and the
+    // controlled player's face (sprite head) is visible in the cover.
+    let drew12 = true;
+    for (const name of ['cover', 'shot', 'goal', 'fulltime']) {
+      try {
+        const staged = stageShot(name, 1);
+        renderer.draw(staged.match.state, { ...ui8, screen: staged.screen });
+      } catch { drew12 = false; }
+    }
+    ok('premium scenes draw (cover/shot/goal/fulltime)', drew12);
+    const cover12 = stageShot('cover', 1);
+    renderer.draw(cover12.match.state, ui8);
+    const ctrl12 = cover12.match.state.controlled;
+    const face12 = countIn(ctrl12.x - 10, ctrl12.y - 70, 20, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
+    ok('premium sprite face drawn (eyes + mouth)', face12 >= 3);
   } catch (err) {
     log.push(`FAIL exception: ${err.message}`);
   }
@@ -520,6 +705,16 @@ function runGame() {
   requestAnimationFrame(frame);
 }
 
-if (shot) runShot(shot);
-else if (selftest) runSelftest();
-else runGame();
+// Boot: load the character assets first (sprite head + SVG parts for all
+// 8 clubs), then build the renderer with them, then run the requested mode.
+// A staged screenshot only sets window.__shotReady after the assets are
+// in, so it never catches a character mid-load.
+async function boot() {
+  charAssets = await loadCharacterAssets();
+  renderer = createRenderer(canvas, charAssets);
+  if (shot) runShot(shot);
+  else if (selftest) runSelftest();
+  else runGame();
+}
+
+boot();

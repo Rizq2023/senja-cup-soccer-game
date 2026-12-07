@@ -168,6 +168,46 @@ function runSelftest() {
       drewGoal = true;
     } catch { drewGoal = false; }
     ok('goal celebration draws (confetti)', drewGoal);
+
+    // 8. The v2 visual overhaul: every staged scene draws without error, and
+    // the canvas actually carries the new visuals (gold arc/ad boards,
+    // player figures, bottom panels + minimap). Pixel counts are loose
+    // smoke checks, not exact art — the real check is the screenshots.
+    const px = canvas.getContext('2d');
+    function countIn(x0, y0, w, h, pred) {
+      const data = px.getImageData(x0, y0, w, h).data;
+      let n = 0;
+      for (let i = 0; i < data.length; i += 16) {
+        if (pred(data[i], data[i + 1], data[i + 2])) n += 1;
+      }
+      return n;
+    }
+    const ui8 = { screen: SCREEN_PLAY, time: 0, difficulty: DIFFICULTIES[1], formationLabel: FORMATIONS['2-1-1'].label, bracket: [], best: '' };
+    let drewAll = true;
+    for (const name of ['cover', 'shot', 'goal', 'fulltime']) {
+      try {
+        const staged = stageShot(name, 1);
+        renderer.draw(staged.match.state, { ...ui8, screen: staged.screen });
+      } catch { drewAll = false; }
+    }
+    ok('v2 scenes draw (cover/shot/goal/fulltime)', drewAll);
+    try {
+      renderer.draw(demoMatch().state, { ...ui8, screen: SCREEN_TITLE });
+    } catch { drewAll = false; }
+    ok('v2 title draws', drewAll);
+    // The shot scene again, then look for the golden arc + ad boards (warm
+    // gold/orange), the red kit, and the bottom panels (dark + bright).
+    const shotStaged = stageShot('shot', 1);
+    renderer.draw(shotStaged.match.state, ui8);
+    const warm = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 200 && g > 110 && b < 160);
+    const red = countIn(0, 0, canvas.width, canvas.height, (r, g, b) => r > 170 && g < 110 && b < 110);
+    const panelDark = countIn(16, 638, 280, 76, (r, g, b) => r < 40 && g < 60 && b < 45);
+    const panelBright = countIn(16, 638, 280, 76, (r, g, b) => r > 180 && g > 180 && b > 150);
+    const mapDark = countIn(560, 638, 160, 76, (r, g, b) => r < 40 && g < 60 && b < 45);
+    ok('v2 gold arc/boards/kit present', warm > 200);
+    ok('v2 red kit present', red > 30);
+    ok('v2 player panel present', panelDark > 3000 && panelBright > 20);
+    ok('v2 minimap present', mapDark > 2000);
   } catch (err) {
     log.push(`FAIL exception: ${err.message}`);
   }

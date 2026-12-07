@@ -7,12 +7,12 @@
 // stages that scene instead of running the loop, paints it twice and sets
 // window.__shotReady for a screenshot. ?selftest=1 runs the checks below and
 // sets window.__selftest when they finish.
-import { BEST_KEY, CELEBRATION_SECONDS, CLUBS, DIFFICULTIES, FORMATION_IDS, FORMATIONS, STEP } from './config.js';
+import { BEST_KEY, CELEBRATION_SECONDS, CLUBS, DIFFICULTIES, FORMATION_IDS, FORMATIONS, PITCH, STEP } from './config.js';
 import { createRandom, shuffle } from './random.js';
 import { createAudio } from './audio.js';
 import { ACTION_CONFIRM, ACTION_PASS, ACTION_PAUSE, ACTION_SHOOT, ACTION_SWITCH, createInput } from './input.js';
 import { EVENT_FULLTIME, EVENT_GOAL, EVENT_HALF, EVENT_PASS, EVENT_SAVE, EVENT_SHOT, EVENT_WHISTLE, createMatch } from './match.js';
-import { SCREEN_CUP, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, createRenderer, fulltimeZoomFor, goalZoomFor, poseFor, shotZoomFor } from './render.js';
+import { SCREEN_CUP, SCREEN_OVER, SCREEN_PAUSED, SCREEN_PLAY, SCREEN_TITLE, createRenderer, fulltimeZoomFor, goalZoomFor, mapX, poseFor, project, shotZoomFor, standScaleAt } from './render.js';
 import { CHAR_SCALE, POSES, VIS_H, drawCharacter, loadCharacterAssets } from './characters.js';
 import { PLAYER } from './config.js';
 import { stageShot } from './shots.js';
@@ -230,8 +230,11 @@ function runSelftest() {
     renderer.draw(full3.match.state, { ...ui8, screen: SCREEN_OVER });
     // One winner's torso (red kit, full brightness) in the celebration row.
     // The v4 celebration is bigger and zoomed, so the region moved from the
-    // v3 spot (580, 640) to the second celebrant's torso.
-    const celeb = countIn(540, 630, 90, 40, (r, g, b) => (r > 200 && g > 160 && b < 80) || (r > 170 && g < 110 && b < 110));
+    // v3 spot (580, 640) to the second celebrant's torso. (V7: the jersey
+    // gradient darkens the torso's BOTTOM half, so the region moves up to
+    // the bright top half — measured 271 bright samples there, vs 86 in
+    // the old spot.)
+    const celeb = countIn(540, 610, 90, 40, (r, g, b) => (r > 200 && g > 160 && b < 80) || (r > 170 && g < 110 && b < 110));
     ok('v3 celebration draws (fulltime)', celeb > 150);
     const goal3 = stageShot('goal', 1);
     renderer.draw(goal3.match.state, ui8);
@@ -326,7 +329,12 @@ function runSelftest() {
     const cover5 = stageShot('cover', 1);
     renderer.draw(cover5.match.state, ui8);
     const ctrl5 = cover5.match.state.controlled;
-    const face = countIn(ctrl5.x - 10, ctrl5.y - 70, 20, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
+    // V7: the face is drawn at the PROJECTED position (both x and y — the
+    // foreshortening lifts the head) at a depth-scaled height: the eyes
+    // sit ~59*scale above the feet. (V6: the map shifted the head by up to
+    // ~18px near the edges; V7 moves it in y too.)
+    const faceP5 = project(ctrl5.x, ctrl5.y);
+    const face = countIn(faceP5.x - 12, faceP5.y - 59 * faceP5.scale - 8, 24, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
     ok('v5 face drawn (eyes + mouth)', face >= 3);
     // Side stands: the left strip is packed seats now, not bare backdrop.
     const sideStand = countIn(8, 150, 44, 450, (r, g, b) => r > 80 || g > 80 || b > 80);
@@ -391,8 +399,353 @@ function runSelftest() {
     const cover12 = stageShot('cover', 1);
     renderer.draw(cover12.match.state, ui8);
     const ctrl12 = cover12.match.state.controlled;
-    const face12 = countIn(ctrl12.x - 10, ctrl12.y - 70, 20, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
+    // V7: the sprite head is drawn at the projected position (see above).
+    const faceP12 = project(ctrl12.x, ctrl12.y);
+    const face12 = countIn(faceP12.x - 12, faceP12.y - 59 * faceP12.scale - 8, 24, 16, (r, g, b) => r < 90 && g < 75 && b < 65);
     ok('premium sprite face drawn (eyes + mouth)', face12 >= 3);
+    // 13. The V6 2.5D broadcast style: mild trapezoid pitch, 3D goals,
+    // organised ad boards, floodlight towers, individual crowd figures.
+    // (Pixel counts are loose smoke checks; the screenshots are the real
+    // check.) The cover scene shows the whole pitch, both goals, the
+    // stands, the boards and the towers.
+    const cover13 = stageShot('cover', 1);
+    renderer.draw(cover13.match.state, ui8);
+    const isGreen13 = (r, g, b) => g > 100 && g > r + 40 && g > b + 40;
+    const greenSpan = (y) => {
+      const row = px.getImageData(0, y, canvas.width, 1).data;
+      let minX = -1;
+      let maxX = -1;
+      for (let x = 0; x < canvas.width; x += 1) {
+        const i = x * 4;
+        if (isGreen13(row[i], row[i + 1], row[i + 2])) {
+          if (minX < 0) minX = x;
+          maxX = x;
+        }
+      }
+      return maxX - minX;
+    };
+    const topSpan = greenSpan(PITCH.y + 6);
+    const botSpan = greenSpan(PITCH.y + PITCH.h - 6);
+    ok('v6 trapezoid pitch (top edge narrower than bottom)', botSpan - topSpan > 40);
+    // 3D goal: white mesh ABOVE the goal mouth (the roof), where the old
+    // flat net had nothing. (V7: the stronger trapezoid pushed the goal
+    // mouth right — the roof is now at x ~98..138, so the region moves.)
+    const roofWhite = countIn(95, 255, 45, 45, (r, g, b) => r > 200 && g > 200 && b > 200);
+    ok('v6 3D goal net (white mesh above the mouth)', roofWhite > 20);
+    // Vertical side board: gold text down the left edge.
+    const sideGold = countIn(0, 300, 22, 120, (r, g, b) => r > 200 && g > 160 && b < 120);
+    ok('v6 side ad board (gold text, left edge)', sideGold > 10);
+    // (V11: the long banner is BIGGER — 24px tall (y 72..96, was 14px)
+    // with 14px text (was 11px), like the target mockup — Rizky: the
+    // v10 banner was a thin line. It still sits directly above the
+    // pitch, BELOW the top stands (now 5 rows ending at y~72), so it
+    // covers NO spectator. Proof: gold text pixels in the centre gap
+    // (x 400..880, where only the banner text sits — the gold boards
+    // flank it in the same band) and ZERO skin pixels in the whole band
+    // y 72..96. The old V10 sample (y 84..94, text at x 320/640/960)
+    // is obsolete: the banner text moved to the centre (x 490/640/790)
+    // and the boards moved into the same band.)
+    const bannerGold13 = countIn(400, 78, 480, 12, (r, g, b) => r > 200 && g > 160 && b < 120);
+    const bannerSkin13 = countIn(100, 72, 1100, 24, (r, g, b) => r > 120 && g > 90 && b > 60 && r > g && g > b);
+    ok('v11 long banner bigger, covers no spectators (gold text, zero skin)', bannerGold13 > 50 && bannerSkin13 < 5);
+    // Floodlight tower: bright white lamps in the top-left corner.
+    const towerWhite = countIn(10, 6, 52, 28, (r, g, b) => r > 220 && g > 220 && b > 220);
+    ok('v6 floodlight tower (bright lamps, top corner)', towerWhite > 10);
+    // Crowd figures: skin-tone heads in the top stands (not just dots).
+    // (V7: depth fog dims the far rows, so the predicate accepts fogged
+    // skin too — warm tones, r>g>b — instead of only full-bright skin.)
+    const crowdSkin = countIn(0, 0, 400, 50, (r, g, b) => r > 120 && g > 90 && b > 60 && r > g && g > b);
+    ok('v6 crowd figures (skin heads in the stands)', crowdSkin > 10);
+
+    // 14. The V7 2.5D projection (StadiumRenderer25D `project()`): stronger
+    // trapezoid + vertical foreshortening + soft depth scale, jersey
+    // gradient, goal shadow, crowd depth fog. (Pixel counts are loose
+    // smoke checks; the screenshots are the real check.)
+    // Foreshortening: the mid-pitch line maps ABOVE its linear position,
+    // while the top and bottom edges stay put.
+    const midProj = project(640, 360);
+    ok('v7 foreshortening (mid-pitch lifted, edges fixed)',
+      midProj.y < 356 && midProj.y > 340
+      && Math.abs(project(640, 96).y - 96) < 0.5
+      && Math.abs(project(640, 624).y - 624) < 0.5);
+    // Stronger trapezoid: the top edge is ~16% narrower than the bottom
+    // (the V6 gap was ~86px; V7 is ~177px).
+    const topSpan7 = greenSpan(PITCH.y + 6);
+    const botSpan7 = greenSpan(PITCH.y + PITCH.h - 6);
+    ok('v7 trapezoid stronger (top ~16% narrower)', botSpan7 - topSpan7 > 120);
+    // Depth scale: 0.85 at the far edge, 1.05 at the near edge.
+    ok('v7 depth scale (0.85 far, 1.05 near)',
+      Math.abs(project(640, 96).scale - 0.85) < 0.01
+      && Math.abs(project(640, 624).scale - 1.05) < 0.01
+      && project(640, 360).scale > 0.9 && project(640, 360).scale < 0.95);
+    // Goal shadow: the grass apron behind the left goal mouth, under the
+    // net's roof, is darker than open pitch (the shadow shows through the
+    // semi-transparent roof). The roof fill lightens the shadowed grass a
+    // little, so the predicate allows r up to 80. (Without the apron the
+    // shadow fell on dark stands and read as nothing — measured 6.)
+    const goalCover = stageShot('cover', 1);
+    renderer.draw(goalCover.match.state, ui8);
+    const shadowDark = countIn(90, 300, 30, 50, (r, g, b) => r >= 25 && r <= 80 && g >= 80 && g <= 140 && b >= 30 && b <= 85);
+    const openPitch = countIn(900, 300, 30, 50, (r, g, b) => r >= 25 && r <= 80 && g >= 80 && g <= 140 && b >= 30 && b <= 85);
+    ok('v7 goal shadow on grass (mouth darker than open pitch)', shadowDark > openPitch + 10 && shadowDark > 20);
+    // Jersey gradient: the torso has a bright top AND a darker bottom
+    // (PSF yellow kit: #f5c518 at the top, ~0.62-shaded at the bottom;
+    // sampled above the shorts, which start at SVG y=19).
+    const off7 = document.createElement('canvas');
+    off7.width = 200; off7.height = 120;
+    const octx7 = off7.getContext('2d');
+    octx7.fillStyle = '#2f7d32'; octx7.fillRect(0, 0, 200, 120);
+    drawCharacter(octx7, charAssets, 0, 10, 100, 100, 'idle', {});
+    const torsoTop = (() => {
+      const d = octx7.getImageData(86, 54, 28, 6).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) { if (d[i] > 220 && d[i + 1] > 170 && d[i + 2] < 80) n += 1; }
+      return n;
+    })();
+    const torsoBottom = (() => {
+      const d = octx7.getImageData(86, 68, 28, 6).data;
+      let n = 0;
+      for (let i = 0; i < d.length; i += 4) { if (d[i] >= 120 && d[i] <= 190 && d[i + 1] >= 90 && d[i + 1] <= 150 && d[i + 2] < 60) n += 1; }
+      return n;
+    })();
+    ok('v7 jersey gradient (bright top, darker bottom)', torsoTop > 5 && torsoBottom > 5);
+    // Crowd fog: the far (top) rows are dimmer than the near (bottom)
+    // rows. Fogged red shirts are dim red; unfogged red is bright red.
+    // (Cover scene: the goal crowd is not drawn, so only the stands count.)
+    const topDimRed = countIn(0, 0, 400, 50, (r, g, b) => r > 110 && r < 190 && g > 25 && g < 90 && b > 25 && b < 90);
+    const topBrightRed = countIn(0, 0, 400, 50, (r, g, b) => r > 200 && g < 110 && b < 110);
+    const botDimRed = countIn(300, 646, 200, 60, (r, g, b) => r > 110 && r < 190 && g > 25 && g < 90 && b > 25 && b < 90);
+    const botBrightRed = countIn(300, 646, 200, 60, (r, g, b) => r > 200 && g < 110 && b < 110);
+    ok('v7 crowd fog (top rows dimmer than bottom rows)', topDimRed > topBrightRed && botBrightRed > botDimRed);
+    // Goal zoom now includes the net: the goal mouth's projected position
+    // and the scorer's projected x both sit inside the zoomed window.
+    const goal7 = stageShot('goal', 1);
+    const gz7 = goalZoomFor(goal7.match.state);
+    const gteam7 = goal7.match.state.banner.team;
+    const gmouthX7 = goal7.match.state.attackRight[gteam7] ? PITCH.x + PITCH.w : PITCH.x;
+    if (gz7) {
+      const fp7 = project(gz7.fx, gz7.fy);
+      const left7 = fp7.x * (1 - 1 / gz7.z);
+      const right7 = fp7.x + (1280 - fp7.x) / gz7.z;
+      const top7 = fp7.y * (1 - 1 / gz7.z);
+      const bottom7 = fp7.y + (720 - fp7.y) / gz7.z;
+      const mouth7 = project(gmouthX7, PITCH.y + PITCH.h / 2);
+      const scorer7 = goal7.match.state.teams[gteam7]
+        .find((p) => p.name === goal7.match.state.scorers[gteam7].slice(-1)[0].name);
+      const scorerSX7 = scorer7 ? project(scorer7.x, scorer7.y).x : null;
+      ok('v7 goal zoom includes the net + scorer',
+        mouth7.x >= left7 && mouth7.x <= right7
+        && mouth7.y >= top7 && mouth7.y <= bottom7
+        && scorerSX7 !== null && scorerSX7 >= left7 && scorerSX7 <= right7);
+    } else {
+      ok('v7 goal zoom includes the net + scorer', false);
+    }
+    // 15. The V8 fixes (Rizky, 8 Des 04:58 WIB): tiered side stands,
+    // floating banner removed, bigger scoreboard, cyan ground ring,
+    // directional shadows. (Pixel counts are loose smoke checks; the
+    // screenshots are the real check.)
+    const cover15 = stageShot('cover', 1);
+    renderer.draw(cover15.match.state, ui8);
+    // (a) Tier lines VISIBLE (V9, V10): one 0.25 line under every tier
+    // row. A line row is much brighter than the plain gap row 1px above
+    // it. V10 re-calibration (cover scene): top line (under the row at
+    // y=2, line y=18) 106.9 vs gap 84.1; side line (under the row at
+    // y=117, line y=135) 109.4 vs gap 65.1; bottom line (under the row
+    // at y=649, line y=671) 92.8 vs gap 37.3 — so +15 separates them
+    // with room to spare on all three sides. V11: the top rows are
+    // TIGHTER (14px pitch, 16px figures, 5 rows) — the tier line under
+    // the first row (y=0, line y=13) sits INSIDE the figures' bodies,
+    // showing only in the 2px horizontal gaps between figures, so the
+    // top line reads much fainter than the side/bottom lines (which sit
+    // in clear gaps). The top threshold is therefore looser (+3); the
+    // step surfaces (alternating light/dark bands) carry the top tiers.
+    // The old V10 top sample at y=18 no longer exists: the top rows
+    // moved to y=0,14,28,42,56.
+    function avgGreen(x0, y0, w, h) {
+      const d = px.getImageData(x0, y0, w, h).data;
+      let sum = 0;
+      for (let i = 0; i < d.length; i += 4) sum += d[i + 1];
+      return sum / (d.length / 4);
+    }
+    // Top band: the tier line under the first row (y=0) sits at y≈13;
+    // x 900..1100 is clear of the scoreboard, boards and towers.
+    const topLine = avgGreen(900, 13, 200, 1);
+    const topGap = avgGreen(900, 12, 200, 1);
+    // Side band: the tier line under the row at y=117 sits at y≈135;
+    // x 30..140 is inside the row (it runs to the slanted pitch edge).
+    const sideLine = avgGreen(30, 135, 110, 1);
+    const sideGap = avgGreen(30, 134, 110, 1);
+    // Bottom band: the tier line under the first bottom row (y=649)
+    // sits at y≈671; x 300..500 is clear of the panels and minimap.
+    const botLine = avgGreen(300, 671, 200, 1);
+    const botGap = avgGreen(300, 670, 200, 1);
+    ok('v9 tier lines visible (line brighter than the gap beside it)', topLine > topGap + 3 && sideLine > sideGap + 15 && botLine > botGap + 15);
+    // (b) V10 25px side gap: the strip between the slanted pitch edge
+    // and the nearest side row is the dark-green apron, with NO
+    // spectator in it. At world y=200 the edge projects to screen
+    // (ex, ey); sample the 25px strip just inside the edge for skin /
+    // saturated-shirt / white pixels. Measured: 0 / 0 / 0.
+    const edge200 = project(PITCH.x, 200);
+    const isSkin15 = (r, g, b) => r > 120 && g > 90 && b > 60 && r > g && g > b;
+    const isColorful15 = (r, g, b) => { const m = Math.max(r, g, b); const n = Math.min(r, g, b); return (m - n > 90) && m > 120; };
+    const gapSkin = countIn(Math.round(edge200.x - 24), Math.round(edge200.y - 6), 22, 12, isSkin15);
+    const gapColor = countIn(Math.round(edge200.x - 24), Math.round(edge200.y - 6), 22, 12, isColorful15);
+    ok('v10 25px side gap (apron empty of spectators)', gapSkin < 3 && gapColor < 5);
+    // (c) Scoreboard bigger: the score digits are larger — more white
+    // text pixels in the scoreboard panel than V7's smaller type. (The
+    // panel is 480x66 at y=10; the score sits at y~44.) Measured V8
+    // (28px score): 83 sampled white pixels; V7 (22px) would be ~51
+    // (area scales with the square of the size), so >65 separates them.
+    const scoreWhite = countIn(400, 10, 480, 66, (r, g, b) => r > 200 && g > 200 && b > 200);
+    ok('v8 scoreboard bigger (more white text in the panel)', scoreWhite > 65);
+    // (d) Cyan ground ring: cyan pixels on the ground ellipse around the
+    // controlled player (LESTARI, the ball owner in the cover scene).
+    // Sample a thin horizontal strip at the player's feet, where the
+    // ellipse crosses it — cyan (r low, g/b high), not the V7 gold ring.
+    const ctrl15 = cover15.match.state.controlled;
+    const ringP = project(ctrl15.x, ctrl15.y);
+    const ringCyan = countIn(Math.round(ringP.x - 34), Math.round(ringP.y - 2), 68, 5, (r, g, b) => r < 90 && g > 200 && b > 170);
+    ok('v8 active ring is cyan (cyan pixels at the ball owner\'s feet)', ringCyan >= 3);
+    // (e) Directional shadow: a shadow darkens the grass (g drops below
+    // the plain-grass green, but stays greener than the stand dark). The
+    // shadow falls down-left of a player's feet, so a box down-left of
+    // the feet has shadow pixels and a box up-right does not.
+    const far9 = cover15.match.state.teams[0].find((p) => p.number === 9);
+    const farP = project(far9.x, far9.y);
+    const isShadowed = (r, g, b) => g < 130 && g > r + 30 && r < 80;
+    const shDownLeft = countIn(Math.round(farP.x - 20), Math.round(farP.y + 12), 16, 12, isShadowed);
+    const shUpRight = countIn(Math.round(farP.x + 6), Math.round(farP.y - 30), 16, 12, isShadowed);
+    ok('v8 shadow is directional (dark down-left of the feet, not up-right)', shDownLeft > 5 && shDownLeft > shUpRight);
+    // 16. The V9 stands (Rizky, 8 Des 05:15 WIB): ALL stands rebuilt as
+    // horizontal tiered rows with visible tier lines, bigger figures,
+    // depth-scaled size/spacing, and stand shapes that follow the
+    // trapezoid pitch. (Pixel counts are loose smoke checks; the
+    // screenshots are the real check.)
+    // (a) Depth scale: the same 0.85 (far) -> 1.05 (near) as project().
+    ok('v9 stand depth scale (0.85 far, 1.05 near)',
+      Math.abs(standScaleAt(0) - 0.85) < 0.001
+      && Math.abs(standScaleAt(PITCH.y) - 0.85) < 0.001
+      && Math.abs(standScaleAt(PITCH.y + PITCH.h) - 1.05) < 0.001
+      && Math.abs(standScaleAt(720) - 1.05) < 0.001
+      && Math.abs(standScaleAt(PITCH.y + PITCH.h / 2) - 0.95) < 0.001);
+    // (b) Side rows are HORIZONTAL: the heads of one side row sit on a
+    // single baseline (skin pixels in the head band of the row at y=117),
+    // and NO heads sit in the gap below the figures (the row's figures
+    // end at y≈133; the next row starts at y=136). Measured: 57 sampled
+    // skin pixels in the head band, 1 in the gap — so the row reads as
+    // one aligned tier, not scattered dots. (V11: the gap sample is
+    // y 133..134 ONLY — the tier line sits at y=135, and with the
+    // bigger heads (r 5s) + the warm light cone the line row itself now
+    // reads as warm-toned (it matches the broad skin predicate), so
+    // sampling y=135 would count the line, not stray heads. The line
+    // looks fine in the screenshots; this is a test artefact, not a
+    // visual defect.)
+    const isSkin9 = (r, g, b) => r > 120 && g > 90 && b > 60 && r > g && g > b;
+    const sideHeads = countIn(30, 118, 110, 8, isSkin9);
+    const sideGapSkin = countIn(30, 133, 110, 2, isSkin9);
+    ok('v9 side rows horizontal (heads aligned, none between rows)', sideHeads > 15 && sideGapSkin < 5);
+    // (c) Figures are BIGGER near than far: the longest run of skin
+    // pixels in a head band is a head's diameter — ~8px in the far top
+    // band (scale 0.85, heads r≈4.25) vs ~10px in the near bottom band
+    // (scale 1.05, heads r≈5.25). (V11: heads grew from r 4.6s to 5s,
+    // so the runs grow from ~8/10 to ~8.5/10.5; thresholds tightened
+    // from >=5/>=8 to >=6/>=9. V10: the bottom rows moved to y=649, so
+    // the bottom head band is y 652..660, not 641..649 — the old sample
+    // is empty now, measured 0.)
+    function maxSkinRun(x0, y0, w, h) {
+      const data = px.getImageData(x0, y0, w, h).data;
+      let best = 0;
+      for (let y = 0; y < h; y += 1) {
+        let run = 0;
+        for (let x = 0; x < w; x += 1) {
+          const i = (y * w + x) * 4;
+          if (isSkin9(data[i], data[i + 1], data[i + 2])) { run += 1; if (run > best) best = run; }
+          else run = 0;
+        }
+      }
+      return best;
+    }
+    const topHeadRun = maxSkinRun(900, 5, 200, 8);
+    const botHeadRun = maxSkinRun(780, 652, 190, 8);
+    ok('v9 figures bigger near (heads wider in the bottom band)', topHeadRun >= 6 && botHeadRun >= 9 && botHeadRun > topHeadRun);
+    // 17. The V10 stands (Rizky, 8 Des 05:32 WIB): tribun seperti target
+    // — plang panjang kembali DI BAWAH tribun (tidak menutupi penonton),
+    // celah 25px di semua sisi, anak tangga beton, papan iklan menonjol
+    // di latar bersih, penonton lebih besar/detail. (Pixel counts are
+    // loose smoke checks; the screenshots are the real check.)
+    const cover17 = stageShot('cover', 1);
+    renderer.draw(cover17.match.state, ui8);
+    const isSkin17 = (r, g, b) => r > 120 && g > 90 && b > 60 && r > g && g > b;
+    const isGold17 = (r, g, b) => r > 200 && g > 160 && b < 120;
+    // (a) Bottom gap: 25px between the pitch bottom edge (y=624) and the
+    // first bottom row (y=649). Sample y 638..648, x 300..560 (between
+    // the left panel and the minimap, clear of both): no skin, no
+    // saturated shirts. Measured: skin 1 (a head top just touching the
+    // y=649 boundary), colorful 0 — so < 5 separates clean from covered.
+    const isColorful17 = (r, g, b) => { const m = Math.max(r, g, b); const n = Math.min(r, g, b); return (m - n > 90) && m > 120; };
+    const botGapSkin17 = countIn(300, 638, 260, 10, isSkin17);
+    const botGapColor17 = countIn(300, 638, 260, 10, isColorful17);
+    ok('v10 25px bottom gap (no spectators below the pitch)', botGapSkin17 < 5 && botGapColor17 < 5);
+    // (b) Gold boards readable on a clean background: gold text present
+    // and no skin showing through the now-opaque boards (the V10 boards
+    // are fill alpha 1.0, so figures behind them are fully hidden).
+    // (V11: the boards moved DOWN into the banner band (y 72..96, was
+    // y 58..82) so the top stands regain their 5th row — the sample
+    // moves with them. The old y=58 sample is now top stands.)
+    const boardGold17 = countIn(20, 72, 185, 24, isGold17);
+    const boardSkin17 = countIn(20, 72, 185, 24, isSkin17);
+    ok('v10 gold boards readable on clean background', boardGold17 > 50 && boardSkin17 < 5);
+    // (c) Vertical side boards stand out: gold text present on the left
+    // board (measured 186) with the stronger 2px solid-gold border and
+    // 12px text, and the side rows 8px clear of the board.
+    const vertGold17 = countIn(0, 300, 22, 120, isGold17);
+    ok('v10 vertical side boards stand out (gold text)', vertGold17 > 50);
+    // (d) V11: 5 top rows (not 4) — the 5th row sits at y=56, its
+    // figures ending at y~72 just above the bigger banner (y 72..96).
+    // Sample the strip y 70..72, x 900..1100 (clear of the scoreboard,
+    // boards and towers): in V11 it holds the 5th row's shirt-coloured
+    // bodies; in V10 (4 rows ending y~69, banner at y 82) it was bare
+    // stand. (The old V10 "top gap" check — no spectator in y 72..81 —
+    // is obsolete: that strip IS the banner now, and the section-13
+    // banner test already proves the band y 72..96 is spectator-free.)
+    const fifthRowColor = countIn(900, 70, 200, 2, isColorful17);
+    ok('v11 five top rows (5th row bodies just above the banner)', fifthRowColor > 5);
+    // 18. The V11 fixes (Rizky, 8 Des 05:52 WIB — "Semuanya"): all six
+    // V10 defects fixed. (Pixel counts are loose smoke checks; the
+    // screenshots are the real check. The light cones are verified
+    // visually only — no pixel test separates a soft 0.10-alpha cone
+    // from the mowing stripes — and the bigger figures are covered by
+    // the tightened v9 head-run thresholds in section 16c.)
+    const cover18 = stageShot('cover', 1);
+    renderer.draw(cover18.match.state, ui8);
+    const isWhite18 = (r, g, b) => r > 200 && g > 200 && b > 200;
+    const isGold18 = (r, g, b) => r > 200 && g > 160 && b < 120;
+    // (a) Bigger banner text (14px, was 11px): the text top now reaches
+    // y~79, so gold pixels appear in y 78..84 (centre gap, banner text
+    // only). In V10 the 11px text (baseline 92) did not reach above
+    // y~84, and y 78..82 was bare stand above the old banner (y 82).
+    const bannerTopGold = countIn(400, 78, 480, 6, isGold18);
+    ok('v11 banner text bigger (gold reaches y 78..84)', bannerTopGold > 10);
+    // (b) Bigger goals (60x60 visual, was 40x42): more white mesh and
+    // frame in the left-goal region (x 40..180, y 250..450) than the
+    // smaller V10 net. (The LOGICAL mouth is unchanged — goal tests in
+    // sections 1-6 still pass.)
+    const goalWhite18 = countIn(40, 250, 140, 200, isWhite18);
+    ok('v11 goals bigger (more white mesh in the goal region)', goalWhite18 > 100);
+    // (c) Bigger floodlight towers (64x36 head, 5x4 = 20 lamps, was
+    // 52x28 with 4x3 = 12 lamps): more bright-white lamp pixels in the
+    // top-left tower head. (countIn subsamples 1-in-4 pixels, so the
+    // counted 135 ≈ 540 actual white pixels for 20 lamps; the V10
+    // tower (12 smaller lamps) would count ≈ 72 — so >100 separates
+    // them. The old >400 assumed full pixel counts and was wrong.)
+    const towerWhite18 = countIn(4, 4, 64, 36, isWhite18);
+    ok('v11 floodlight tower bigger (more lamp pixels)', towerWhite18 > 100);
+    // (d) White clock (#ffffff, was pale green hudMuted): white pixels
+    // in the clock strip (x 600..680, y 56..68, below the score at
+    // y 24..44 and clear of the sub-labels). The pale-green V10 clock
+    // (r=167) fails the white predicate (r>200), so this separates them.
+    const clockWhite18 = countIn(600, 56, 80, 12, isWhite18);
+    ok('v11 scoreboard clock white (white pixels in the clock strip)', clockWhite18 > 20);
   } catch (err) {
     log.push(`FAIL exception: ${err.message}`);
   }

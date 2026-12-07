@@ -39,6 +39,17 @@ function numberColor(kit) {
   return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1d3557' : '#ffffff';
 }
 
+/** Darken (f < 1) or lighten (f > 1) a #rrggbb colour. Used for the
+ *  jersey gradient shading (V7, guide: primary -> shadow). Exported so
+ *  render.js can shade the from-behind celebration figures the same way. */
+export function shadeColor(hex, f) {
+  const h = hex.replace('#', '');
+  const r = Math.min(255, Math.max(0, Math.round(parseInt(h.slice(0, 2), 16) * f)));
+  const g = Math.min(255, Math.max(0, Math.round(parseInt(h.slice(2, 4), 16) * f)));
+  const b = Math.min(255, Math.max(0, Math.round(parseInt(h.slice(4, 6), 16) * f)));
+  return `#${r.toString(16).padStart(2, '0')}${g.toString(16).padStart(2, '0')}${b.toString(16).padStart(2, '0')}`;
+}
+
 /**
  * Build the per-club "look" (jersey/trim/numberColor/skin/hair/shorts/sock/
  * shoe) from a CLUBS entry. The jersey is the club home colour; the trim
@@ -108,7 +119,10 @@ export function svgParts(team, nums) {
   const shout = `<ellipse cx="0" cy="-9" rx="2.4" ry="3" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/>`;
   const cheer = `<ellipse cx="0" cy="-9" rx="3" ry="3.6" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/><ellipse cx="0" cy="-7.6" rx="1.5" ry="1.2" fill="#e88"/>`;
   const torsoSvg = (n) => `
-      <rect x="-13" y="0" width="26" height="20" rx="5" fill="${C.jersey}" stroke="${C.trim}" stroke-width="1.2"/>
+      <defs><linearGradient id="jg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="${C.jersey}"/><stop offset="1" stop-color="${shadeColor(C.jersey, 0.62)}"/>
+      </linearGradient></defs>
+      <rect x="-13" y="0" width="26" height="20" rx="5" fill="url(#jg)" stroke="${C.trim}" stroke-width="1.2"/>
       <rect x="-6" y="0" width="12" height="3" rx="1.5" fill="${C.trim}"/>
       <path d="M -5 3 L 0 8 L 5 3" stroke="${C.trim}" stroke-width="1.4" fill="none"/>
       <rect x="-13" y="4" width="2.5" height="16" fill="${C.trim}"/>
@@ -123,7 +137,10 @@ export function svgParts(team, nums) {
     headFocused: svgWrap(headFace(focused), '-15 -30 30 32', 30, 32),
     // pivot = shoulder (0,0); arm hangs 0..19 in y
     arm: svgWrap(`
-      <rect x="-4" y="0" width="8" height="6" fill="${C.jersey}" stroke="#2b2118" stroke-width="0.7"/>
+      <defs><linearGradient id="jg" x1="0" y1="0" x2="0" y2="1">
+        <stop offset="0" stop-color="${C.jersey}"/><stop offset="1" stop-color="${shadeColor(C.jersey, 0.62)}"/>
+      </linearGradient></defs>
+      <rect x="-4" y="0" width="8" height="6" fill="url(#jg)" stroke="#2b2118" stroke-width="0.7"/>
       <rect x="-4" y="4.5" width="8" height="1.5" fill="${C.trim}"/>
       <rect x="-3.2" y="5" width="6.4" height="11" rx="3" fill="${C.skin}" stroke="#2b2118" stroke-width="0.7"/>
       <circle cx="0" cy="17.5" r="2.8" fill="${C.skin}" stroke="#2b2118" stroke-width="0.7"/>`,
@@ -175,9 +192,50 @@ export async function loadSvgParts(look, nums) {
 // memutar seluruh figur) dan opts.headband (pita putih kiper), plus
 // fallback ke kepala SVG bila headImg null.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// Stadium lighting (V8): the floodlights stand in the top corners, so
+// every shadow falls DOWN-LEFT, away from the light — one consistent
+// direction for every player and the ball, like the target mockup.
+// LIGHT_DIR is a unit vector (screen space, y down); LIGHT_ANGLE is the
+// rotation of a shadow ellipse's long axis. Shadows are elongated
+// ellipses along that direction with soft edges (a radial gradient, dark
+// at the feet end fading to transparent), never hard blobs under the
+// boots. render.js imports these for the ball and celebration shadows,
+// so all shadows share one light.
+// ---------------------------------------------------------------------------
+/** Unit vector shadows fall along (down-left, away from the top-corner floodlights). */
+export const LIGHT_DIR = { x: -0.34, y: 0.94 };
+/** Rotation of a shadow ellipse's long axis (radians). */
+export const LIGHT_ANGLE = Math.atan2(LIGHT_DIR.y, LIGHT_DIR.x);
+
+/** A soft directional shadow ellipse: dark at the centre, fading to
+ *  transparent at the rim, long axis rotated by `angle`. Drawn in screen
+ *  space; the caller positions it. */
+export function drawSoftShadow(ctx, cx, cy, rx, ry, angle, alpha) {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(angle);
+  ctx.scale(rx, ry);
+  const grad = ctx.createRadialGradient(0, 0, 0, 0, 0, 1);
+  grad.addColorStop(0, `rgba(0,0,0,${alpha})`);
+  grad.addColorStop(0.7, `rgba(0,0,0,${alpha * 0.55})`);
+  grad.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.arc(0, 0, 1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+/** Player ground shadow (V8): an elongated soft ellipse along the light
+ *  direction, centred slightly down-left of the feet — not a hard blob
+ *  under the boots. `w` is the character's screen width (S * UNIT_H). */
 export function drawShadow(ctx, x, groundY, w) {
-  ctx.fillStyle = 'rgba(0,0,0,0.3)';
-  ctx.beginPath(); ctx.ellipse(x + 3, groundY + 5, w * 0.32, w * 0.09, 0, 0, Math.PI * 2); ctx.fill();
+  const rx = w * 0.36;
+  const ry = w * 0.11;
+  const cx = x + LIGHT_DIR.x * w * 0.09;
+  const cy = groundY + 5 + LIGHT_DIR.y * w * 0.09;
+  drawSoftShadow(ctx, cx, cy, rx, ry, LIGHT_ANGLE, 0.34);
 }
 
 function drawPart(ctx, img, px, py, angle, vw, vh, dy) {
@@ -280,7 +338,10 @@ export async function loadCharacterAssets() {
 export function drawCharacter(ctx, assets, clubIndex, number, x, groundY, poseName, opts = {}) {
   const parts = assets.parts[clubIndex];
   if (!parts) return;
-  drawHybridChar(ctx, parts, assets.headImg, x, groundY, poseName, CHAR_SCALE, {
+  // V7: scaleMul (depth scale from the projection) scales the whole
+  // figure — 1 when omitted, so the offscreen silhouette test is
+  // unaffected.
+  drawHybridChar(ctx, parts, assets.headImg, x, groundY, poseName, CHAR_SCALE * (opts.scaleMul || 1), {
     number,
     headband: !!opts.headband,
     rot: opts.rot || 0,

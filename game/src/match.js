@@ -17,6 +17,29 @@ export const EVENT_SHOT = 16;
 export const EVENT_PASS = 32;
 export const EVENT_WHISTLE = 64;
 
+/** Match minute for a half/clock pair (V15: the scoreboard shows minutes
+ *  only — "46'" — so the renderer shares this exact formula with the
+ *  ticker instead of re-deriving it). A 360s match maps to 90 minutes. */
+export function matchMinuteFor(half, clock) {
+  const total = (half - 1) * HALF_SECONDS + clock;
+  return Math.max(1, Math.floor(total / 4) + 1);
+}
+
+/** Match clock as elapsed "MM:SS" (V15b, Rizky — jam papan skor "55:00"):
+ *  the same total game seconds as matchMinuteFor, rendered as elapsed
+ *  match time instead of the minute in progress. 4 game-seconds = 1
+ *  match-minute, so each game-second is 15 match-seconds: half 1 clock
+ *  181 -> 45:15 (the ticker still says 46', the minute in progress);
+ *  half 2 clock 40 -> 55:00, Rizky's example. The ticker keeps the
+ *  minute form — only the scoreboard clock uses this. */
+export function matchClockText(half, clock) {
+  const total = (half - 1) * HALF_SECONDS + clock;
+  const totalMatchSeconds = Math.floor(total * 15);
+  const mm = Math.floor(totalMatchSeconds / 60);
+  const ss = totalMatchSeconds % 60;
+  return `${String(mm).padStart(2, '0')}:${String(ss).padStart(2, '0')}`;
+}
+
 function dist(ax, ay, bx, by) {
   return Math.hypot(ax - bx, ay - by);
 }
@@ -67,9 +90,23 @@ export function createMatch(options) {
     banner: null, // {text, sub, team, t}
     penalty: null, // {kicks: [{team, dir, dive, result}], turn: 0|1, round: 1, done}
     events: [],
+    commentary: [], // live commentator lines {minute, text} (V14) — latest last, capped at 5
     winner: null,
     manOfMatch: null,
   };
+
+  // Live commentator feed (V14, Rizky — ticker komentator Bahasa
+  // Indonesia, seperti Kampung Cup / Solstice Strikers): every real
+  // match event pushes one line {minute, text} (latest last, capped
+  // at 5), so the renderer can show the newest event in the ticker
+  // strip. The lines are Indonesian, built from the actual event
+  // (scorer, keeper, score) — never static text. Corners are NOT in
+  // the feed: the game has no corner mechanic (the ball bounces off
+  // the boards and stays in play), so there is no corner event.
+  function say(text) {
+    state.commentary.push({ minute: matchMinute(), text });
+    if (state.commentary.length > 5) state.commentary.shift();
+  }
 
   function buildTeams() {
     state.teams = [homeSquad, awaySquad].map((squad, team) =>
@@ -219,6 +256,7 @@ export function createMatch(options) {
     kickBall(state.ball, player.x, player.y, goal.x, ty, speed, rise);
     state.ball.noTrap = player; // the shooter cannot re-trap his own shot
     state.stats.shots[player.team] += 1;
+    say(`${player.name} menembak ke arah gawang!`);
     // On-target is counted where the shot ends up (goal or save), not at the
     // kick: a rising shot can clear the bar even when aimed inside the mouth.
     return true;
@@ -304,6 +342,7 @@ export function createMatch(options) {
       ball.shotBy = null;
       state.stats.saves[defending] += 1;
       state.crowd = Math.min(1, state.crowd + 0.25);
+      say(`${keeper.name} menyelamatkan tendangan!`);
       return true;
     }
     return false;
@@ -327,6 +366,7 @@ export function createMatch(options) {
       team: scoringTeam,
       t: CELEBRATION_SECONDS,
     };
+    say(`GOOOL! ${(shooter || { name: '—' }).name} mencetak gol untuk ${CLUBS[scoringTeam === 0 ? state.homeClub : state.awayClub].name}!`);
     state.kickoffTeam = 1 - scoringTeam; // the team that conceded kicks off
     state.ball = createBall();
     state.ball.x = PITCH.x + PITCH.w / 2;
@@ -334,8 +374,7 @@ export function createMatch(options) {
   }
 
   function matchMinute() {
-    const total = (state.half - 1) * HALF_SECONDS + state.clock;
-    return Math.max(1, Math.floor(total / 4) + 1);
+    return matchMinuteFor(state.half, state.clock);
   }
 
   function endHalf() {
@@ -345,6 +384,7 @@ export function createMatch(options) {
       state.half = 2;
       state.clock = 0;
       state.attackRight = [false, true]; // teams swap ends
+      say(`Babak pertama berakhir! Skor ${state.score[0]}-${state.score[1]}.`);
       return EVENT_HALF | EVENT_WHISTLE;
     }
     return endMatch();
@@ -358,6 +398,9 @@ export function createMatch(options) {
     state.phase = 'fulltime';
     state.winner = state.score[0] > state.score[1] ? 0 : state.score[0] < state.score[1] ? 1 : null;
     computeManOfMatch();
+    say(state.winner === null
+      ? `Pertandingan berakhir imbang ${state.score[0]}-${state.score[1]}!`
+      : `Pertandingan berakhir! ${CLUBS[state.winner === 0 ? state.homeClub : state.awayClub].name} menang ${state.score[0]}-${state.score[1]}!`);
     return EVENT_FULLTIME | EVENT_WHISTLE;
   }
 
@@ -379,6 +422,7 @@ export function createMatch(options) {
     state.phase = 'penalties';
     state.penalty = { kicks: [], turn: 0, round: 1, done: false, awaiting: 'shoot', message: '' };
     state.banner = { text: 'ADU PENALTI', sub: '5 tendangan bergantian — pilih arah, tekan Space', team: 0, t: 3 };
+    say('Adu penalti! Lima tendangan menentukan pemenang!');
   }
 
   /** Resolve one kick. dir/dive: 'left' | 'center' | 'right'. */
@@ -390,6 +434,9 @@ export function createMatch(options) {
     else if (shootDir === 'center' && diveDir !== 'center') result = 'goal';
     if (result === 'goal' && shootDir !== 'center' && rnd() < 0.1) result = 'missed';
     pen.kicks.push({ team: shooterTeam, dir: shootDir, dive: diveDir, result });
+    if (result === 'goal') say('Gol dari titik penalti!');
+    else if (result === 'saved') say('Tendangan penalti berhasil diselamatkan!');
+    else say('Tendangan penalti meleset!');
     if (result === 'goal') state.score[shooterTeam] += 1;
     pen.turn = 1 - pen.turn;
     if (pen.turn === 0) pen.round += 1;
@@ -408,6 +455,7 @@ export function createMatch(options) {
       state.winner = winner;
       computeManOfMatch();
       state.banner = { text: 'PENALTI SELESAI', sub: `${CLUBS[winner === 0 ? state.homeClub : state.awayClub].name} menang adu penalti`, team: winner, t: 4 };
+      say(`${CLUBS[winner === 0 ? state.homeClub : state.awayClub].name} menang adu penalti!`);
     }
     return result;
   }
@@ -422,6 +470,7 @@ export function createMatch(options) {
   buildTeams();
   resetPositions(0);
   state.phase = 'play';
+  say(`Kick-off! ${CLUBS[state.homeClub].name} vs ${CLUBS[state.awayClub].name} dimulai!`);
 
   return {
     state,
@@ -432,6 +481,7 @@ export function createMatch(options) {
     penaltyKick,
     aiPenaltyDir,
     matchMinute,
+    matchMinuteFor,
     /** The autopilot intent for the human team (drives staged screenshots). */
     autopilotIntent(player) {
       return planPlayer(player, {
@@ -454,6 +504,7 @@ export function createMatch(options) {
           state.banner = null;
           resetPositions(state.kickoffTeam);
           state.phase = 'play';
+          say(`Kick-off! ${CLUBS[state.kickoffTeam === 0 ? state.homeClub : state.awayClub].name} memulai kembali.`);
         }
         return events;
       }
@@ -462,6 +513,7 @@ export function createMatch(options) {
         if (state.phaseTimer <= 0) {
           resetPositions(0);
           state.phase = 'play';
+          say('Babak kedua dimulai!');
         }
         return events;
       }

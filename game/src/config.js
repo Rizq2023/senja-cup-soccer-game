@@ -76,14 +76,14 @@ export const FORMATION_IDS = ['2-1-1', '1-2-1', '1-1-2'];
  * every name below was made up for this game.
  */
 export const CLUBS = [
-  { name: 'Pantai Senja FC', short: 'PSF', home: '#f5c518', away: '#1d3557', accent: '#e63946', stadium: 'Stadion Senja Raya' },
-  { name: 'Gelora Merdeka', short: 'GMR', home: '#e63946', away: '#f1faee', accent: '#1d3557', stadium: 'Stadion Gelora Merdeka' },
-  { name: 'Bukit Angin United', short: 'BAU', home: '#2a9d8f', away: '#fefae0', accent: '#e76f51', stadium: 'Stadion Bukit Angin' },
-  { name: 'Sungai Biru FC', short: 'SBF', home: '#4361ee', away: '#ffd60a', accent: '#f1faee', stadium: 'Stadion Sungai Biru' },
-  { name: 'Kopi Pahit SC', short: 'KPS', home: '#6c3a1f', away: '#f4f1de', accent: '#bc6c25', stadium: 'Stadion Kopi Pahit' },
-  { name: 'Lembah Hijau FC', short: 'LHF', home: '#588157', away: '#dad7cd', accent: '#a3b18a', stadium: 'Stadion Lembah Hijau' },
-  { name: 'Pesisir United', short: 'PSU', home: '#ff7b00', away: '#003049', accent: '#eae2b7', stadium: 'Stadion Pesisir' },
-  { name: 'Pelita Malam FC', short: 'PMF', home: '#8338ec', away: '#ffbe0b', accent: '#3a0ca3', stadium: 'Stadion Pelita Malam' },
+  { name: 'Pantai Senja FC', short: 'PSF', home: '#f5c518', away: '#1d3557', accent: '#e63946', keeper: '#166534', stadium: 'Stadion Senja Raya' },
+  { name: 'Gelora Merdeka', short: 'GMR', home: '#e63946', away: '#f1faee', accent: '#1d3557', keeper: '#1e40af', stadium: 'Stadion Gelora Merdeka' },
+  { name: 'Bukit Angin United', short: 'BAU', home: '#2a9d8f', away: '#fefae0', accent: '#e76f51', keeper: '#991b1b', stadium: 'Stadion Bukit Angin' },
+  { name: 'Sungai Biru FC', short: 'SBF', home: '#4361ee', away: '#ffd60a', accent: '#f1faee', keeper: '#166534', stadium: 'Stadion Sungai Biru' },
+  { name: 'Kopi Pahit SC', short: 'KPS', home: '#6c3a1f', away: '#f4f1de', accent: '#bc6c25', keeper: '#1e40af', stadium: 'Stadion Kopi Pahit' },
+  { name: 'Lembah Hijau FC', short: 'LHF', home: '#588157', away: '#dad7cd', accent: '#a3b18a', keeper: '#991b1b', stadium: 'Stadion Lembah Hijau' },
+  { name: 'Pesisir United', short: 'PSU', home: '#ff7b00', away: '#003049', accent: '#eae2b7', keeper: '#1e40af', stadium: 'Stadion Pesisir' },
+  { name: 'Pelita Malam FC', short: 'PMF', home: '#8338ec', away: '#ffbe0b', accent: '#3a0ca3', keeper: '#166534', stadium: 'Stadion Pelita Malam' },
 ];
 
 /** First names and family names to build fictional squads from. */

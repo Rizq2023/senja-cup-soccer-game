@@ -32,9 +32,11 @@
 // pure screen-space UI (scoreboard, panels, minimap, banner) is untouched.
 // The zoom cameras (goal/shot/fulltime) return world foci; draw() maps the
 // focus with project() before applying the transform.
-import { BALL, CELEBRATION_SECONDS, CLUBS, FIELD, FONT, GOAL, PALETTE, PITCH, PLAYER } from './config.js';
+import { AI, BALL, CELEBRATION_SECONDS, CLUBS, FIELD, FONT, GOAL, PALETTE, PITCH, PLAYER } from './config.js';
+import { attackGoal } from './ai.js';
 import { createRandom } from './random.js';
-import { VIS_H, LIGHT_ANGLE, LIGHT_DIR, drawCharacter, drawSoftShadow, shadeColor } from './characters.js';
+import { matchClockText, matchMinuteFor } from './match.js';
+import { CHAR_SCALE, NECK_LIFT, VIS_H, LIGHT_ANGLE, LIGHT_DIR, drawCharacter, drawReferee, drawSoftShadow, shadeColor, shortsColor } from './characters.js';
 
 // V7 projection constants (StadiumRenderer25D `project()`, adapted):
 // top edge 940 wide (170..1110) vs bottom 1120 (80..1200) = ~16% narrower
@@ -99,7 +101,7 @@ const RING_R = Math.round(VIS_H * 0.33); // ring around the controlled player
 const RING_CYAN = '#00f5d4'; // V8: the active ring is cyan, like the target mockup
 const RING_FLAT = 0.45; // V8: ground-ellipse aspect (ry/rx) — flat on the 2.5D pitch
 const ARC_R = Math.round(VIS_H * 0.4); // stamina arc radius
-const TOP_Y = VIS_H; // head top above the feet (name label sits above it)
+const TOP_Y = VIS_H + NECK_LIFT * CHAR_SCALE; // head top above the feet (name label sits above it; V15: + the neck lift)
 // The ball grows with the players so it stays about head-sized.
 const BALL_DRAW_SCALE = 1.5;
 // Goal camera: how far it zooms onto the scorer, and how fast it gets
@@ -108,6 +110,13 @@ const BALL_DRAW_SCALE = 1.5;
 // state only, so the same seed always gives the same frame.
 const GOAL_ZOOM = 1.6;
 const GOAL_ZOOM_RAMP = 0.4;
+// Visual net box depth/height (V11: 60x60, was 40x42). The LOGICAL mouth
+// (GOAL.halfWidth, GOAL.depth) is untouched — only the drawn box grows.
+// Module-level (V16) so goalZoomFor can clamp the zoom to keep the net
+// inside the frame; createRenderer's apron/drawGoals use these same
+// constants.
+const GOAL_VIS_DEPTH = 60;
+const GOAL_VIS_HEIGHT = 60;
 // Full-time camera: the celebration fills more of the frame.
 const FULLTIME_ZOOM = 1.3;
 // Shooting camera (v5): a light push-in while a hard shot flies, so the
@@ -150,6 +159,50 @@ export function poseFor(state, p) {
   if (sp > 60) return 'run';
   if (sp < 15) return 'idle';
   return 'run';
+}
+
+/** V14 aim line (Rizky — garis bidik seperti Neon Striker Cup): the
+ *  cyan line from the ball to the goal the shot is heading for.
+ *  (V16: cyan, was gold — the gold line clashed with the golden shot
+ *  arc.) Shown only while it describes a real shot: (a) the controlled
+ *  player owns the ball inside shooting range (AI.shootRange) — the
+ *  line shows where a shot pressed now would be aimed (the far post,
+ *  the same default aim doShoot uses, without its random error); (b)
+ *  a shot is in flight — the line follows the ball's velocity to the
+ *  goal line. Display only: it never changes the shot. Null outside
+ *  a live shot in 'play' (never during a goal celebration,
+ *  half-time, penalties or full time), and null when the carrier is
+ *  out of range, so the frame stays clean. Screen coordinates, like
+ *  the zoom helpers. */
+export function aimLineFor(state) {
+  if (state.phase !== 'play') return null;
+  const ball = state.ball;
+  const goalY = PITCH.y + PITCH.h / 2;
+  let endX;
+  let endY;
+  if (ball.owner !== null) {
+    // (a) Ball carrier about to shoot: only the controlled player,
+    // only inside shooting range.
+    if (ball.owner !== state.controlled) return null;
+    const goal = attackGoal(state.attackRight[ball.owner.team]);
+    if (Math.hypot(ball.owner.x - goal.x, ball.owner.y - goal.y) > AI.shootRange) return null;
+    endX = goal.x;
+    endY = goal.y + (ball.owner.y < goal.y ? -GOAL.halfWidth * 0.55 : GOAL.halfWidth * 0.55);
+  } else if (ball.shotBy !== null && ball.kickFrom) {
+    // (b) Shot in flight: extend the velocity to the goal line.
+    const goal = attackGoal(state.attackRight[ball.shotBy]);
+    if (ball.vx === 0) return null;
+    const t = (goal.x - ball.x) / ball.vx;
+    if (t <= 0) return null; // already past the line / moving away
+    endX = goal.x;
+    endY = Math.min(goalY + GOAL.halfWidth - 4,
+      Math.max(goalY - GOAL.halfWidth + 4, ball.y + ball.vy * t));
+  } else {
+    return null;
+  }
+  const bp = project(ball.x, ball.y);
+  const ep = project(endX, endY);
+  return { x1: bp.x, y1: bp.y - ball.z * bp.scale, x2: ep.x, y2: ep.y };
 }
 
 /** Where the shooting camera looks: between the ball and the goal mouth it
@@ -215,6 +268,42 @@ export function goalZoomFor(state) {
   // zoom can actually reach a goal at the edge.
   fx = Math.min(1220, Math.max(60, fx));
   fy = Math.min(660, Math.max(60, fy));
+  // V16 (Rizky — "Semuanya", perbaikan #3): keep the attacked goal's NET
+  // inside the frame. The zoom maps an unzoomed screen point p to
+  // Fx + (p - Fx) * z, so the net's back edge (mouth screen x -/+ the
+  // visual depth) lands off-screen when the projected focus sits too far
+  // from the goal — measured on the staged goal (seed 1): focus screen
+  // x 209, net back edge at -17px (17px off-screen left). Solve for the
+  // largest (left goal) / smallest (right goal) projected focus that
+  // keeps the back edge >= 12px inside the frame, then convert that
+  // screen focus back to a world fx at the focus's depth (project() is
+  // linear in x at fixed y). The grass apron (1.2x depth) may still run
+  // a few px off-screen — it is plain green on green, not a defect.
+  // The zoom level itself is untouched: only the focus moves.
+  if (z > 1.001) {
+    const MARGIN = 12;
+    const focusP = project(fx, fy);
+    const mouthP = project(goalX, goalY);
+    let fxScreen = focusP.x;
+    if (goalX === PITCH.x) {
+      const netBack = mouthP.x - GOAL_VIS_DEPTH;
+      const maxFx = (netBack * z - MARGIN) / (z - 1);
+      if (fxScreen > maxFx) fxScreen = maxFx;
+    } else {
+      const netBack = mouthP.x + GOAL_VIS_DEPTH;
+      const minFx = (netBack * z - (FIELD.width - MARGIN)) / (z - 1);
+      if (fxScreen < minFx) fxScreen = minFx;
+    }
+    if (fxScreen !== focusP.x) {
+      const normY = Math.min(1, Math.max(0, (fy - PITCH.y) / PITCH.h));
+      const perspY = Math.pow(normY, PERSP_EXP);
+      const topLeftX = PITCH.x + PITCH.w / 2 - TRAP_TOP_W / 2;
+      const topRightX = PITCH.x + PITCH.w / 2 + TRAP_TOP_W / 2;
+      const leftEdge = topLeftX + perspY * (PITCH.x - topLeftX);
+      const rightEdge = topRightX + perspY * (PITCH.x + PITCH.w - topRightX);
+      fx = PITCH.x + ((fxScreen - leftEdge) / (rightEdge - leftEdge)) * PITCH.w;
+    }
+  }
   return { fx, fy, z };
 }
 
@@ -223,11 +312,89 @@ export function fulltimeZoomFor() {
   return { fx: FIELD.width / 2, fy: 640, z: FULLTIME_ZOOM };
 }
 
+/** Linesman spots (V18, Rizky — "Papan iklan dan tribun dimundurkan
+ *  sedikit kasih ruangan lapangan untuk wasit garis"): unzoomed screen
+ *  positions on the touchline strips the boards moved back for — the
+ *  top strip (y 84..96, banner moved up to y 60..84) and the bottom
+ *  strip (y 624..636, banner moved down to y 636..650). One linesman
+ *  per touchline, on opposite halves like a real match (top-left half,
+ *  bottom-right half), feet on the strip, outside the pitch. Drawn in
+ *  the zoomed world block like the referee, so the cameras carry them;
+ *  their screen positions are fixed (they patrol their half), so in
+ *  the tight goal/full-time zooms they may leave the frame — like the
+ *  corner flags, they read fully in the cover (the whole-pitch view).
+ *  They wear the referee's kit (black, bald, numberless — the
+ *  officials' look), so they read as officials, not players. */
+export const LINESMAN_SPOTS = [
+  { x: 300, y: 90 },
+  { x: 980, y: 630 },
+];
+
+/** The referee's WORLD position (V17, Rizky — "kasih jarak lapangan
+ *  kosong untuk wasit"): a pure function of the match state, so the
+ *  staged screenshots, the game and the tests all agree. The referee
+ *  trails the ball from the centre side — never on top of the play —
+ *  and keeps a clear ring around himself:
+ *  - full time: the world players are not drawn (drawFulltime shows
+ *    only the pitch + the screen-space celebration), so the referee
+ *    stands at a fixed bottom-left spot (world 320, 615) that the
+ *    full-time zoom (focus 640,640, 1.3x) lands below the stats panel
+ *    and left of the celebrating row, alone on the grass.
+ *  - otherwise: the ball + 170px toward the pitch centre, pushed away
+ *    from every player to >= 80px, clamped to the central strip
+ *    (world x 280..1000, y 150..580) so he never enters the goal clear
+ *    zones (screen x < 170 / > 1110) and never crowds the goalmouth.
+ *  Visual only: the referee never touches physics, AI, scoring or the
+ *  ball — no fouls, no cards, no collision. */
+export function refereeFor(state) {
+  if (state.phase === 'fulltime') return { x: 320, y: 615 };
+  const ball = state.ball;
+  const cx = PITCH.x + PITCH.w / 2;
+  const cy = PITCH.y + PITCH.h / 2;
+  let dx = cx - ball.x;
+  let dy = cy - ball.y;
+  const len = Math.hypot(dx, dy);
+  if (len < 10) {
+    // Ball on the centre spot (e.g. reset after a goal, so the goal
+    // scene's ball sits at the centre): the direction to the centre
+    // is undefined, and the naive offset lands the referee ON the
+    // ball. Stand off below it instead, toward the bottom of the
+    // pitch, so the referee is clear of the ball and the centre spot.
+    dx = 0; dy = 1;
+  } else {
+    dx /= len; dy /= len;
+  }
+  let x = ball.x + dx * 170;
+  let y = ball.y + dy * 170;
+  // Keep a clear ring: push away from every player to >= 80px.
+  const players = [];
+  for (let t = 0; t < 2; t += 1) for (const p of state.teams[t]) players.push(p);
+  for (let iter = 0; iter < 3; iter += 1) {
+    for (const p of players) {
+      const px = x - p.x;
+      const py = y - p.y;
+      const d = Math.hypot(px, py);
+      if (d < 80 && d > 0.01) {
+        x = p.x + (px / d) * 80;
+        y = p.y + (py / d) * 80;
+      } else if (d <= 0.01) {
+        x = p.x + 80;
+      }
+    }
+    // Stay inside the central strip (out of the goal clear zones).
+    x = Math.min(1000, Math.max(280, x));
+    y = Math.min(580, Math.max(150, y));
+  }
+  return { x, y };
+}
+
+/** Match clock, elapsed "MM:SS" (V15b, Rizky — "55:00": jam papan skor
+ *  tambah detiknya). "45:15" at half 1 clock 181, "55:00" at half 2
+ *  clock 40 — the same total game seconds as matchMinuteFor, rendered
+ *  as elapsed match time. The ticker keeps the minute form ("46'"),
+ *  the minute in progress — only the scoreboard clock is MM:SS. */
 function clockText(state) {
-  const total = Math.floor(state.clock);
-  const mm = String(Math.floor(total / 60)).padStart(2, '0');
-  const ss = String(total % 60).padStart(2, '0');
-  return `${state.half === 1 ? '1H' : '2H'} ${mm}:${ss}`;
+  return matchClockText(state.half, state.clock);
 }
 
 /** "Gilang Hidayat" -> "G. HIDAYAT" (initial + family name, as on a broadcast). */
@@ -271,9 +438,8 @@ export function createRenderer(canvas, assets) {
   // The LOGICAL mouth (GOAL.halfWidth, GOAL.depth) is untouched — only
   // the drawn box grows — so goal detection, keeper AI and scoring are
   // unchanged. The apron exclusion below must match the drawn apron
-  // (visual depth x 1.2), so it uses the same constants.
-  const GOAL_VIS_DEPTH = 60;
-  const GOAL_VIS_HEIGHT = 60;
+  // (visual depth x 1.2), so it uses the same constants (now module-level,
+  // see GOAL_VIS_DEPTH above).
   // A goal's grass apron (V8): no figure inside either goal's apron —
   // the apron is drawn over the stands in drawGoals, so a figure there
   // would be half-covered by the green apron and read as cut off. The
@@ -293,6 +459,57 @@ export function createRenderer(canvas, assets) {
       const leftX = q.topL + t * (q.botL - q.topL);
       const rightX = q.topR + t * (q.botR - q.topR);
       if (x >= leftX - 4 && x <= rightX + 4) return true;
+    }
+    return false;
+  }
+  // Goal clear zone (V13, Rizky, 8 Des 06:56 WIB — "Hilangkan atau
+  // geser lagi penonton dibelakang gawang jangan mepet gawang seperti
+  // itu"). The apron quad only covers the mouth + 12px, so the
+  // side-stand rows run right up behind the net: their first figure
+  // sits ~12px behind the net's back edge, and the rows just above /
+  // below the net hug its roof and floor. The clear zone is a screen
+  // rect with NO figure, NO dense dot and NO goal-crowd seat inside
+  // it, so the goal "breathes" with a visible green apron gap on
+  // every side. The exclusion (figures, dots) and the green paint
+  // both read these same rects, so one change covers all three
+  // layers. drawPitch() runs after drawStands(), so the pitch itself
+  // (grass + lines) is redrawn on top of the paint and the goals /
+  // players / HUD draw after that — only the stands are cleared.
+  // V15b: the zone was the net box + 28px behind / 64px above-below
+  // (y 159-474, x to the net's back edge + 28 = 106 / 1174).
+  // V15c (Rizky, 8 Des 08:12 WIB — "Lihat dengan jelas yang salah
+  // lingkari masih ada" + "Anda sangat tidak teliti"): that zone left
+  // spectators in TWO places — the side stands ABOVE it (y 96-159)
+  // and BELOW it (y 474-640), AND a wedge beside the net: the stands
+  // follow the trapezoid, so at the top they reach x 145 (left) /
+  // 1135 (right), wider than the net's back edge + 28 — measured
+  // ~1000 crowd px per side in x 106-145 / 1135-1174, y 159-300,
+  // ~8-10 figures per side the old rect never touched. So the zone is
+  // now the FULL side strip: screen edge to the pitch TOP edge
+  // (170 / 1110 — the widest the stands ever get, so the whole wedge
+  // is covered), y PITCH.y (96, just below the gold boards) to 640
+  // (just above the bottom player panels). The top (y 0-96) and
+  // bottom (y 640-720) stands are untouched.
+  const GOAL_ZONE_TOP = PITCH.y; // 96
+  const GOAL_ZONE_BOT = 640;
+  const GOAL_ZONE_L = PITCH.x + PITCH.w / 2 - TRAP_TOP_W / 2; // 170
+  const GOAL_ZONE_R = PITCH.x + PITCH.w / 2 + TRAP_TOP_W / 2; // 1110
+  const goalClearZones = [
+    { x0: 0, x1: GOAL_ZONE_L, y0: GOAL_ZONE_TOP, y1: GOAL_ZONE_BOT },
+    { x0: GOAL_ZONE_R, x1: FIELD.width, y0: GOAL_ZONE_TOP, y1: GOAL_ZONE_BOT },
+  ];
+  function inGoalClearZone(x, y) {
+    for (const z of goalClearZones) {
+      if (x >= z.x0 && x <= z.x1 && y >= z.y0 && y <= z.y1) return true;
+    }
+    return false;
+  }
+  // A figure's whole bounding box against the zone (not just its
+  // centre): a figure straddling the zone edge would otherwise poke a
+  // head or a shoulder into the clean gap.
+  function boxHitsGoalZone(x0, y0, x1, y1) {
+    for (const z of goalClearZones) {
+      if (x1 >= z.x0 && x0 <= z.x1 && y1 >= z.y0 && y0 <= z.y1) return true;
     }
     return false;
   }
@@ -317,19 +534,30 @@ export function createRenderer(canvas, assets) {
   // alternating step-surface bands, not the lines; the v11 tier test
   // measures the step bands.
   // rows, near scale, starting 25px below the pitch edge (y=649).
-  // Side bands: one wedge per side — each row runs from the vertical ad
-  // board (x 30 / 1250, 8px clear of the board so it stands out) to
-  // 25px short of the slanted pitch edge, so the row length follows the
-  // trapezoid and a dark-green apron strip (drawn in drawStands) fills
-  // the 25px gap. (The pitch edge is at x=170 at the top and x=80 at
+  // Side bands: one wedge per side — each row runs from the screen edge
+  // (V15: the vertical ad boards are GONE — Rizky: they read as a
+  // straight border, not part of the pitch — so the side rows now run
+  // to x 8 / 1272 and the stands reach the edges, like the top and
+  // bottom bands) to 25px short of the slanted pitch edge, so the row
+  // length follows the trapezoid and a dark-green apron strip (drawn in
+  // drawStands) fills the 25px gap. (The pitch edge is at x=170 at the top and x=80 at
   // the bottom, so the space beside the pitch is wider at the top —
   // that IS the field shape; a row near the top is longer, a row near
   // the bottom shorter.) Row spacing grows with depth, 22px*s far ->
   // 23px near. Side rows stop when their figures would reach the pitch
   // bottom edge, so no figure is ever hidden behind the bottom banner.
   const GAP = 25;
+  // V18 (Rizky — "Papan iklan dan tribun dimundurkan sedikit kasih
+  // ruangan lapangan untuk wasit garis"): the top rows run on a 10px
+  // pitch now (was 14px), so the 5 rows end at y~56 instead of y~72
+  // and the banner + boards move up 12px (y 60..84, was 72..96) —
+  // leaving a 12px grass strip (y 84..96) between the boards and the
+  // pitch top edge for the linesman. The 5 rows are kept (V11); the
+  // figures overlap 6px between rows instead of 2px, which reads as a
+  // packed stand. The banner still covers no spectator (the 5th row
+  // ends ~4px clear of the banner at y=60).
   const topTierRows = [];
-  for (let y = 0, i = 0; i < 5; y += 14, i += 1) topTierRows.push({ y, x0: 8, x1: FIELD.width - 8, s: SCALE_FAR, p: 14 });
+  for (let y = 0, i = 0; i < 5; y += 10, i += 1) topTierRows.push({ y, x0: 8, x1: FIELD.width - 8, s: SCALE_FAR, p: 10 });
   const bottomTierRows = [];
   for (let y = PITCH.y + PITCH.h + GAP, i = 0; i < 3; y += 23, i += 1) bottomTierRows.push({ y, x0: 8, x1: FIELD.width - 8, s: SCALE_NEAR, p: 23 });
   const sideTierRows = [];
@@ -340,8 +568,8 @@ export function createRenderer(canvas, assets) {
       const edgeL = project(PITCH.x, sy).x;
       const edgeR = project(PITCH.x + PITCH.w, sy).x;
       const p = Math.round(22 * s);
-      sideTierRows.push({ y: sy, x0: 30, x1: Math.floor(edgeL) - GAP, s, p });
-      sideTierRows.push({ y: sy, x0: Math.ceil(edgeR) + GAP, x1: FIELD.width - 30, s, p });
+      sideTierRows.push({ y: sy, x0: 8, x1: Math.floor(edgeL) - GAP, s, p });
+      sideTierRows.push({ y: sy, x0: Math.ceil(edgeR) + GAP, x1: FIELD.width - 8, s, p });
       sy += p;
     }
   }
@@ -384,6 +612,12 @@ export function createRenderer(canvas, assets) {
       const s = row.s;
       const cy = row.y + 10 * s;
       if (inApron(fx + 8 * s, cy) || inApron(fx + 1 * s, row.y + 19 * s) || inApron(fx + 15 * s, row.y + 19 * s)) continue;
+      // V13: no figure inside either goal's clear zone — the whole
+      // bounding box INCLUDING the raised arms (a figure's arm reaches
+      // ~2s left/right of its body, so [fx, fx+16s] alone would let an
+      // arm poke into the gap; the arms are skin, so they read as a
+      // spectator even when the body sits just outside the zone).
+      if (boxHitsGoalZone(fx - 2 * s, row.y, fx + 18 * s, row.y + 19 * s)) continue;
       if (jumpSet.has(k)) {
         crowd.push({ x: fx, y: row.y, s, color, phase: seatRnd() * Math.PI * 2, raised: seatRnd() < 0.3, skin: SEAT_SKINS[Math.floor(seatRnd() * SEAT_SKINS.length)], hair: Math.floor(seatRnd() * 4) });
       } else {
@@ -455,33 +689,16 @@ export function createRenderer(canvas, assets) {
   // jumping crowd — lives above, before the confetti, so the jumping
   // crowd can sit on the same tier grid as the seated figures.)
 
-  // Goal crowd frame (v5): a screen-space crowd that stays visible during
-  // the goal zoom, when the world-space stands sit outside the zoomed
-  // window and the goal frame would otherwise be bare green pitch plus
-  // confetti. Drawn after the zoom is restored, before the HUD, so the
-  // scoreboard and bottom panels cover it where they sit. Two rows top
-  // and bottom, one column each side — a frame around the action, never
-  // over it.
-  const goalCrowd = [];
-  const goalCrowdRnd = createRandom(20261213);
-  // (V10: the side columns sit at x 30 / 1250 — 8px clear of the
-  // vertical ad boards, like the V10 side rows — so the bigger figures
-  // never touch the board text. Spacing matches the bigger V10 figures.)
-  for (const y of [6, 24]) {
-    for (let x = 8; x <= 1272; x += 16) {
-      goalCrowd.push({ x, y: y + (goalCrowdRnd() - 0.5) * 2, s: standScaleAt(y), color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
-    }
-  }
-  for (const y of [680, 700]) {
-    for (let x = 8; x <= 1272; x += 19) {
-      goalCrowd.push({ x, y: y + (goalCrowdRnd() - 0.5) * 2, s: standScaleAt(y), color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
-    }
-  }
-  for (const x of [30, 1250]) {
-    for (let y = 100; y <= 620; y += 22) {
-      goalCrowd.push({ x: x + (goalCrowdRnd() - 0.5) * 2, y, s: standScaleAt(y), color: ROW_COLORS[Math.floor(goalCrowdRnd() * ROW_COLORS.length)] });
-    }
-  }
+  // Goal crowd frame (v5): REMOVED in V15 (Rizky — "Saat cetak gol kenapa
+  // penonton malah masuk lapangan"). The frame was screen-space seats
+  // drawn over the goal zoom: the side columns (screen x 30 / 1250)
+  // mapped to world x ~69 — inside the goal area — and the top/bottom
+  // rows mapped onto the grass too, so the zoomed goal shot showed
+  // spectators standing ON the pitch. The world-space side stands are
+  // fine during the zoom (they sit on dark stand background, mostly
+  // off-screen), and only the celebrating players may be on the pitch —
+  // so the whole frame, its builder and drawGoalCrowd are deleted. The
+  // confetti stays (paper, not spectators).
 
   // Celebration confetti (v3): a fixed scatter of coloured paper around
   // the full-time celebration, so the staged full-time shot always catches
@@ -511,6 +728,90 @@ export function createRenderer(canvas, assets) {
       color: ROW_COLORS[Math.floor(pitchConfRnd() * ROW_COLORS.length)],
       rot: pitchConfRnd() * Math.PI,
     });
+  }
+
+  // Dense dot crowd (V12, Rizky — tribun seperti Solstice Strikers):
+  // thousands of tiny seeded dots filling the stand areas as a
+  // BACKGROUND mass under the detailed 16px figures. The figures stay
+  // the front layer; the dots fill the dark gaps between/around them so
+  // the stands read as a solid crowd mass from afar, like Solstice's
+  // packed dot stands (the whole top band a mass of dots). Pre-rendered
+  // once to an offscreen canvas — the dots never move — so the
+  // per-frame cost is a single drawImage, not ~6000 rects. Fog is baked
+  // in per dot (far = dimmer), like the figures.
+  // Placement rules (so no existing test breaks and nothing is covered):
+  // - top: y 2..66 (never the banner band y 72..96), clear of the
+  //   scoreboard (x 400..880, y 10..76) and the floodlight heads;
+  // - bottom: y 652..714 (never the 25px gap y 638..648 above the first
+  //   row, never under the panels/minimap);
+  // - sides: only INSIDE the figure rows' own spans (never the gaps
+  //   between rows, never the 25px apron strip, never the goal aprons,
+  //   never the vertical boards).
+  const denseDots = [];
+  const denseRnd = createRandom(20261216);
+  const DENSE_SKIN_SHARE = 0.12;
+  function denseDotAt(x, y) {
+    const skin = denseRnd() < DENSE_SKIN_SHARE;
+    const color = skin
+      ? SEAT_SKINS[Math.floor(denseRnd() * SEAT_SKINS.length)]
+      : ROW_COLORS[Math.floor(denseRnd() * ROW_COLORS.length)];
+    denseDots.push({ x, y, r: 1.6 + denseRnd() * 0.8, color, a: fogAlpha(y) });
+  }
+  // Top band.
+  for (let y = 3; y <= 66; y += 5) {
+    for (let x = 10; x <= 1270; x += 5) {
+      const jx = x + (denseRnd() - 0.5) * 3;
+      const jy = y + (denseRnd() - 0.5) * 3;
+      if (jx > 400 && jx < 880 && jy > 10) continue; // scoreboard
+      if (jx < 68 && jy < 40) continue; // left floodlight head
+      if (jx > 1212 && jy < 40) continue; // right floodlight head
+      denseDotAt(jx, jy);
+    }
+  }
+  // Bottom band.
+  for (let y = 652; y <= 714; y += 5) {
+    for (let x = 10; x <= 1270; x += 5) {
+      const jx = x + (denseRnd() - 0.5) * 3;
+      const jy = y + (denseRnd() - 0.5) * 3;
+      if (jx > 16 && jx < 296) continue; // left player panel
+      if (jx > 560 && jx < 720) continue; // minimap
+      if (jx > 984 && jx < 1264) continue; // right player panel
+      denseDotAt(jx, jy);
+    }
+  }
+  // Side wedges, per figure row (dots only inside a row's own span, so
+  // the gaps between rows stay clean and the tier lines still read).
+  // NOTE: the row's x1 is the apron boundary (25px from the pitch
+  // edge) — inset the dots 6px short of it, because a dot's jitter
+  // (+1.5) + radius (2.4) would otherwise reach ~4px INTO the apron
+  // strip. (inApron only covers the GOAL aprons, not the full-length
+  // 25px apron strip, so it cannot catch this — the inset is the guard.
+  // The figures stay clear because their discrete 18*s spacing ends
+  // ~10px short of x1; the 5px dot grid does not.)
+  for (const row of sideTierRows) {
+    const rowH = 19 * row.s;
+    for (let y = row.y + 2; y <= row.y + rowH; y += 5) {
+      for (let x = row.x0 + 2; x <= row.x1 - 6; x += 5) {
+        const jx = x + (denseRnd() - 0.5) * 3;
+        const jy = y + (denseRnd() - 0.5) * 3;
+        if (inApron(jx, jy)) continue;
+        if (inGoalClearZone(jx, jy)) continue; // V13: no dot behind a goal
+        denseDotAt(jx, jy);
+      }
+    }
+  }
+  // Pre-render once to an offscreen canvas (V12): the dots never move.
+  const denseCanvas = document.createElement('canvas');
+  denseCanvas.width = FIELD.width;
+  denseCanvas.height = FIELD.height;
+  {
+    const dctx = denseCanvas.getContext('2d');
+    for (const d of denseDots) {
+      dctx.globalAlpha = d.a;
+      dctx.fillStyle = d.color;
+      dctx.fillRect(d.x - d.r, d.y - d.r, d.r * 2, d.r * 2);
+    }
+    dctx.globalAlpha = 1;
   }
 
   function resize() {
@@ -644,7 +945,11 @@ export function createRenderer(canvas, assets) {
     // the bigger long banner (drawAdBoards, y 72..96) sits below it,
     // directly above the pitch — so the banner covers no spectator and
     // the 25px gap between the last top row and the pitch edge is banner
-    // + dark stand. The side bands run clean to the 25px apron strips.
+    // + dark stand. V18: the top rows run on an 11px pitch (5 rows,
+    // last figures end y~60) and the banner moved up to y 60..84, so
+    // the 12px strip y 84..96 between the banner and the pitch is open
+    // grass for the linesman — the banner still covers no spectator.
+    // The side bands run clean to the 25px apron strips.
     context.fillStyle = PALETTE.standTop;
     context.fillRect(0, 0, FIELD.width, PITCH.y);
     context.fillStyle = PALETTE.standBottom;
@@ -700,7 +1005,7 @@ export function createRenderer(canvas, assets) {
     // Step surfaces (V10): each tier is a concrete step — a strip behind
     // its figures, alternating slightly lighter / darker, so the tiers
     // read as steps even where the 1px line is hidden by the figures
-    // (the top rows are tight: 14px pitch, 16px figures). The shade
+    // (the top rows are tight: 10px pitch in V18, 16px figures). The shade
     // alternates per LEVEL (distinct y), so the left and right rows at
     // the same height share a shade and consecutive levels differ.
     // Drawn before the figures, so figures sit on top.
@@ -728,6 +1033,10 @@ export function createRenderer(canvas, assets) {
         context.fillRect(row.x0, row.y + row.p - 1, row.x1 - row.x0, 1);
       }
     }
+    // Dense dot crowd (V12): the packed background mass under the
+    // figures — one pre-rendered blit, drawn after the step surfaces
+    // and tier lines, before the figures, so the figures stay on top.
+    context.drawImage(denseCanvas, 0, 0);
     // Tiered crowd rows (V6): individual people now, not dots — a head,
     // a shirt-coloured body, and raised arms on about a third of them.
     // (V7: depth fog — far rows are dimmer.)
@@ -775,15 +1084,57 @@ export function createRenderer(canvas, assets) {
       context.restore();
     }
     context.globalAlpha = 1;
-  }
-
-  /** The goal crowd frame (v5): screen-space seats that stay visible
-   *  during the goal zoom. Called after the zoom is restored and before
-   *  the scoreboard, so the HUD covers it where it sits. (V7: depth fog.) */
-  function drawGoalCrowd() {
-    for (const seat of goalCrowd) {
-      context.globalAlpha = fogAlpha(seat.y);
-      drawCrowdFigure(seat.x, seat.y, seat.color, seatSkin(seat), seatRaised(seat), seat.s, seatHair(seat));
+    // Goal clear zones, plain green (V15, Rizky — "Semua area gawang itu
+    // harus clear dan berwarna hijau saja"): paint both V13 zones solid
+    // pitch green LAST in drawStands, so the tier lines, step surfaces,
+    // wedge fills and stand background inside the zone are all covered
+    // and only grass + goal + apron remain. The goals draw after the
+    // stands (drawGoals), so the net and frame sit on top of this green.
+    // Floodlight glow / light cones tint it slightly afterwards, like
+    // the pitch itself — it stays plain green, with nothing on it.
+    context.fillStyle = PALETTE.pitchA;
+    for (const z of goalClearZones) {
+      context.fillRect(z.x0, z.y0, z.x1 - z.x0, z.y1 - z.y0);
+    }
+    // V16 (Rizky — "Semuanya", perbaikan #5): the full-height clear
+    // zones read as flat empty green — the stadium looks hollow at the
+    // sides. Give them grass texture WITHOUT bringing any spectator
+    // back (Rizky: no crowd behind/beside the goals, ever): (a) the
+    // pitch's own mowing stripes continue into the zones, in phase
+    // with the top edge (94px bands, alternating pitchA/pitchB), so
+    // the green reads as one mown field; (b) the side tiers' empty
+    // concrete lines continue through the zones (1px, no figures on
+    // them), so the stand structure is still there, just unoccupied.
+    // Both stay bright green under the zone tests (pitchA/pitchB pass
+    // isBrightGreen22; a 1px white line blended over green still
+    // does), and no skin or saturated crowd colour is added. Painted
+    // after the green fill; the goals draw after the stands, on top.
+    const ZONE_STRIPE_W = 94; // pitch top-edge stripe width (940/10)
+    const lastSideRowY = sideTierRows.length ? sideTierRows[sideTierRows.length - 1].y : -1;
+    for (const z of goalClearZones) {
+      const left = z.x0 === 0;
+      const base = left ? GOAL_ZONE_L : GOAL_ZONE_R;
+      // The pitch stripe touching the zone (left i=0 pitchA, right i=9
+      // pitchB) sets the phase: the first band inside the zone is the
+      // opposite colour, then they alternate outward.
+      const pitchTouch = left ? 0 : 9;
+      for (let k = 0; ; k += 1) {
+        const b0 = left ? base - ZONE_STRIPE_W * (k + 1) : base + ZONE_STRIPE_W * k;
+        const b1 = left ? base - ZONE_STRIPE_W * k : base + ZONE_STRIPE_W * (k + 1);
+        const x0 = Math.max(z.x0, b0);
+        const x1 = Math.min(z.x1, b1);
+        if (x0 >= x1) break;
+        const isA = ((pitchTouch + 1 + k) % 2) === 0;
+        context.fillStyle = isA ? PALETTE.pitchA : PALETTE.pitchB;
+        context.fillRect(x0, z.y0, x1 - x0, z.y1 - z.y0);
+        if (left && b0 <= z.x0) break;
+        if (!left && b1 >= z.x1) break;
+      }
+      context.fillStyle = 'rgba(255,255,255,0.18)';
+      for (const row of sideTierRows) {
+        if (row.y === lastSideRowY) continue;
+        context.fillRect(z.x0, row.y + row.p - 1, z.x1 - z.x0, 1);
+      }
     }
     context.globalAlpha = 1;
   }
@@ -888,6 +1239,32 @@ export function createRenderer(canvas, assets) {
       context.closePath();
       context.fill();
     }
+    // V18 linesman strips (Rizky — "Papan iklan dan tribun dimundurkan
+    // sedikit kasih ruangan lapangan untuk wasit garis"): the boards
+    // moved back 12px, so the 12px bands just outside the touchlines
+    // (top y 84..96, bottom y 624..636) must read as FIELD (grass),
+    // not the dark stand behind the boards. Paint them with the
+    // pitch's mowing stripes, continued outward in phase with the
+    // adjacent edge (94px bands at the top edge, 112px at the bottom
+    // edge), across the full width — so the linesman stands on green
+    // wherever he patrols. (The mapX clamp makes the stripe edges
+    // vertical outside the pitch, so plain rects continue the phase.)
+    for (let k = -2; k < 12; k += 1) {
+      const x0 = 170 + 94 * k;
+      const x1 = Math.min(FIELD.width, Math.max(0, x0 + 94));
+      const cx0 = Math.max(0, x0);
+      if (cx0 >= x1) continue;
+      context.fillStyle = (k % 2 === 0) ? PALETTE.pitchA : PALETTE.pitchB;
+      context.fillRect(cx0, topY - 12, x1 - cx0, 12);
+    }
+    for (let k = -1; k < 11; k += 1) {
+      const x0 = 80 + 112 * k;
+      const x1 = Math.min(FIELD.width, Math.max(0, x0 + 112));
+      const cx0 = Math.max(0, x0);
+      if (cx0 >= x1) continue;
+      context.fillStyle = (k % 2 === 0) ? PALETTE.pitchA : PALETTE.pitchB;
+      context.fillRect(cx0, botY, x1 - cx0, 12);
+    }
     context.strokeStyle = PALETTE.line;
     context.lineWidth = 3;
     // Pitch outline (trapezoid).
@@ -939,9 +1316,9 @@ export function createRenderer(canvas, assets) {
       context.beginPath();
       context.arc(spot.x, spot.y, 3, 0, Math.PI * 2);
       context.fill();
-      context.beginPath();
-      context.ellipse(spot.x, spot.y, 52 * wScaleMid, 52, 0, side === 0 ? -Math.PI / 3 : Math.PI - Math.PI / 3, side === 0 ? Math.PI / 3 : Math.PI + Math.PI / 3);
-      context.stroke();
+      // V15: the "D" arc outside the box is REMOVED (Rizky — "Hapus saja
+      // garis setengah lingkaran di setiap kotak pinalty"). The box quads,
+      // six-yard boxes, spots, halfway line and centre circle stay.
     }
     // Corner arcs.
     for (const cx of [PITCH.x, PITCH.x + PITCH.w]) {
@@ -966,55 +1343,96 @@ export function createRenderer(canvas, assets) {
     context.globalAlpha = 1;
   }
 
+  /** Corner flags (V17, Rizky — "kasih bendera di setiap sudut lapangan"):
+   *  a small pole + triangular flag at each of the four pitch corners
+   *  (world corners projected through project(), so they follow the
+   *  2.5D trapezoid — top corners narrower, bottom corners wider). The
+   *  pole rises 30px from the corner point; the flag is a bright-yellow
+   *  triangle at the top, pointing INWARD (toward the pitch centre) so
+   *  it stays over the grass and clear of the goal clear zones and the
+   *  V15c zone-test rects. A flag is a pitch MARK, not a spectator —
+   *  it never triggers the zone tests (no skin, no crowd pixels; the
+   *  yellow is outside the skin/crowd predicates). Drawn after the ad
+   *  boards (see draw()/drawFulltime) so the top flags read over the
+   *  boards. */
+  function drawCornerFlags() {
+    const POLE_H = 30;
+    const FLAG_W = 20;
+    const FLAG_H = 13;
+    const corners = [
+      { wx: PITCH.x, wy: PITCH.y, inward: 1 },
+      { wx: PITCH.x + PITCH.w, wy: PITCH.y, inward: -1 },
+      { wx: PITCH.x, wy: PITCH.y + PITCH.h, inward: 1 },
+      { wx: PITCH.x + PITCH.w, wy: PITCH.y + PITCH.h, inward: -1 },
+    ];
+    for (const c of corners) {
+      const p = project(c.wx, c.wy);
+      const bx = p.x;
+      const by = p.y;
+      // Pole: dark, 2px, from the corner point up.
+      context.strokeStyle = '#20242a';
+      context.lineWidth = 2;
+      context.beginPath();
+      context.moveTo(bx, by);
+      context.lineTo(bx, by - POLE_H);
+      context.stroke();
+      // Flag: bright yellow triangle at the top of the pole, pointing
+      // inward (toward the pitch centre).
+      context.fillStyle = PALETTE.gold;
+      context.strokeStyle = '#20242a';
+      context.lineWidth = 1;
+      context.beginPath();
+      context.moveTo(bx, by - POLE_H);
+      context.lineTo(bx + c.inward * FLAG_W, by - POLE_H + FLAG_H / 2);
+      context.lineTo(bx, by - POLE_H + FLAG_H);
+      context.closePath();
+      context.fill();
+      context.stroke();
+    }
+  }
+
   /** Gold "SENJA CUP 2026" ad boards along the top of the pitch. Two boards
    *  on each side of the centred scoreboard clock, so no text is covered. */
   /** Ad boards (V6, organised like the target mockup): four gold
    *  "SENJA CUP 2026" boards along the top (two on each side of the
    *  centred scoreboard), a long dark banner with the same text just
-   *  above the pitch, vertical side boards down both edges, and a dark
-   *  banner just above the bottom panels. Nothing covers the scoreboard,
-   *  the panels or the minimap. */
+   *  above the pitch, and a dark banner just above the bottom panels.
+   *  (V15: the vertical side boards are GONE — see below.) Nothing
+   *  covers the scoreboard, the panels or the minimap. */
   function drawAdBoards() {
-    // Long dark banner just above the pitch (y 72..96), text repeated.
+    // Long dark banner just above the pitch (y 60..84), text repeated.
     // V11: TALLER (24px, was 14px) with BIGGER text (14px, was 11px),
     // like the target mockup — Rizky: the v10 banner was a thin line.
-    // The banner still sits directly above the pitch top edge, BELOW the
-    // top stands. This is NOT the V8 mistake: in V8 the banner covered
-    // spectators because the top rows ran down to y=80; in V11 the top
-    // rows are 5 rows ending at y~72 (figures end y<=72), so the banner
-    // covers NO spectator — the band y 72..96 holds only the banner
-    // itself (proved by the v11 banner test: 0 skin pixels in the band).
-    // Dark teal fill, gold text "SENJA CUP 2026" 3x with a logo mark.
-    // Drawn FIRST in drawAdBoards, so the four gold boards (same band,
-    // y 72..96, below) sit ON TOP of it. The banner text is centred in
-    // the gap between the board groups (x 400..880, below the
-    // scoreboard), because the boards now occupy the flanks in this
-    // band — the trade-off that buys the 5th top row (see the top-row
-    // comment in the V9 layout above).
+    // V18 (Rizky — "Papan iklan dan tribun dimundurkan sedikit kasih
+    // ruangan lapangan untuk wasit garis"): the banner + boards moved
+    // UP 12px (was y 72..96) so a 12px grass strip (y 84..96) opens
+    // between the boards and the pitch top edge for the linesman. The
+    // top stands run on an 11px pitch now (5 rows ending y~60), so the
+    // banner still covers NO spectator — the band y 60..84 holds only
+    // the banner itself (proved by the v11 banner test, updated to the
+    // new band: gold text, zero skin).
+    // Dark teal fill, gold text "SENJA CUP 2026" on the boards below.
+    // V18: the centre-gap banner text (3x "SENJA CUP 2026" + logo
+    // discs at tx 490/640/790) is GONE — moving the band up 12px put
+    // it behind the scoreboard (x 400..880, y 10..76), which covers
+    // the whole centre gap down to y=76, so the text (baseline 77)
+    // was ~95% hidden. The four gold boards on the flanks still
+    // carry "SENJA CUP 2026" (4x, fully visible), so the competition
+    // name is not lost; the centre gap is just the dark band under
+    // the scoreboard now.
     context.fillStyle = '#0e2a26';
-    context.fillRect(0, 72, FIELD.width, 24);
+    context.fillRect(0, 60, FIELD.width, 24);
     context.fillStyle = 'rgba(245,197,24,0.6)';
-    context.fillRect(0, 72, FIELD.width, 1);
-    context.fillRect(0, 95, FIELD.width, 1);
-    for (const tx of [490, 640, 790]) {
-      // Logo mark: gold-ringed teal disc with a white "S".
-      context.fillStyle = '#0e2a26';
-      context.strokeStyle = PALETTE.gold;
-      context.lineWidth = 1.5;
-      context.beginPath();
-      context.arc(tx - 70, 84, 6, 0, Math.PI * 2);
-      context.fill();
-      context.stroke();
-      text('S', tx - 70, 87, 8, '#f1faee', 'center', 'bold');
-      text('SENJA CUP 2026', tx, 89, 14, PALETTE.gold, 'center', 'bold');
-    }
+    context.fillRect(0, 60, FIELD.width, 1);
+    context.fillRect(0, 83, FIELD.width, 1);
     // Four gold boards. V11: moved DOWN into the banner band (y 72..96,
     // was y 58..82) so the top stands regain their 5th row — the top
     // band y 0..72 is now free of boards. The boards sit ON the banner
     // band (drawn after the banner), flanking the banner text in the
     // centre. Fully opaque fill (V10) so no spectator shows through —
     // a clean dark background behind the gold text, like the target.
-    const y = 72;
+    // V18: the whole band moved UP 12px with the banner (y 60..84).
+    const y = 60;
     const h = 24;
     const groups = [[20, 390], [890, 1260]];
     for (const [x0, x1] of groups) {
@@ -1032,32 +1450,26 @@ export function createRenderer(canvas, assets) {
         text('SENJA CUP 2026', x + w / 2, y + 17, 14, PALETTE.gold, 'center', 'bold');
       }
     }
-    // Vertical side boards down both edges (y 96..624), text vertical.
-    // V10: made to STAND OUT (Rizky: they looked gone in V9) — 2px solid
-    // gold border (was 1px at 0.5 alpha), 12px text (was 11px), and the
-    // side rows now start 8px clear of the board (x 30 / 1250), so no
-    // figure ever touches the board.
-    for (const side of [0, 1]) {
-      const bx = side === 0 ? 0 : FIELD.width - 22;
-      context.fillStyle = 'rgba(8,18,12,1)';
-      context.fillRect(bx, PITCH.y, 22, PITCH.h);
-      context.strokeStyle = PALETTE.gold;
-      context.lineWidth = 2;
-      context.strokeRect(bx + 1, PITCH.y + 1, 20, PITCH.h - 2);
-      context.save();
-      context.translate(bx + 11, PITCH.y + PITCH.h / 2);
-      context.rotate(side === 0 ? -Math.PI / 2 : Math.PI / 2);
-      text('SENJA CUP 2026', 0, 4, 12, PALETTE.gold, 'center', 'bold');
-      context.restore();
-    }
-    // Dark banner just above the bottom panels (y 624..638).
+    // Vertical side boards down both edges: REMOVED in V15 (Rizky —
+    // "plang iklannya paling sudut gambar hapus semua atau sesuaikan
+    // kemiringannya dengan lapangan jangan seperti Border lurus saya
+    // seperti itu"). The side stands now run to the screen edges (see
+    // sideTierRows), so there is no empty strip and no straight border.
+    // The gold horizontal boards on top STAY.
+    // Dark banner just above the bottom panels (y 636..650).
+    // V18 (Rizky — "Papan iklan dan tribun dimundurkan sedikit kasih
+    // ruangan lapangan untuk wasit garis"): the banner moved DOWN 12px
+    // (was y 624..638) so a 12px grass strip (y 624..636) opens
+    // between the pitch bottom edge and the banner for the linesman.
+    // The bottom stands stay (first row y 649) — the banner ends at
+    // y 650, overlapping the first row's top by 1px only.
     context.fillStyle = 'rgba(8,18,12,0.92)';
-    context.fillRect(0, 624, FIELD.width, 14);
+    context.fillRect(0, 636, FIELD.width, 14);
     context.fillStyle = 'rgba(245,197,24,0.25)';
-    context.fillRect(0, 624, FIELD.width, 1);
-    context.fillRect(0, 637, FIELD.width, 1);
+    context.fillRect(0, 636, FIELD.width, 1);
+    context.fillRect(0, 649, FIELD.width, 1);
     for (const tx of [160, 480, 800, 1120]) {
-      text('SENJA CUP 2026', tx, 635, 10, PALETTE.gold, 'center', 'bold');
+      text('SENJA CUP 2026', tx, 647, 10, PALETTE.gold, 'center', 'bold');
     }
   }
 
@@ -1239,11 +1651,29 @@ export function createRenderer(canvas, assets) {
         // 2.5D perspective), with a soft glow, not a hard gold circle.
         // (V7 drew a gold circle; on a foreshortened pitch a circle
         // reads as floating, not lying on the ground.)
+        // V15 (Rizky — "Buat lingkaran di bawah pemain itu jangan warna
+        // mati namun kasih seperti cahaya atau light seperti itu"): the
+        // ring is now a LIGHT — a radial-gradient glow pool under the
+        // player (bright cyan centre fading to nothing) plus the ring
+        // stroke with a stronger blur, so it reads as light spilling on
+        // the grass instead of a flat coloured band.
+        context.save();
+        context.translate(sx, sy);
+        context.scale(1, RING_FLAT);
+        const glow = context.createRadialGradient(0, 0, 0, 0, 0, RING_R * sc * 1.6);
+        glow.addColorStop(0, 'rgba(0,245,212,0.30)');
+        glow.addColorStop(0.55, 'rgba(0,245,212,0.12)');
+        glow.addColorStop(1, 'rgba(0,245,212,0)');
+        context.fillStyle = glow;
+        context.beginPath();
+        context.arc(0, 0, RING_R * sc * 1.6, 0, Math.PI * 2);
+        context.fill();
+        context.restore();
         context.save();
         context.strokeStyle = RING_CYAN;
         context.lineWidth = 3;
         context.shadowColor = RING_CYAN;
-        context.shadowBlur = 10;
+        context.shadowBlur = 18;
         context.beginPath();
         context.ellipse(sx, sy, RING_R * sc, RING_R * sc * RING_FLAT, 0, 0, Math.PI * 2);
         context.stroke();
@@ -1274,6 +1704,7 @@ export function createRenderer(canvas, assets) {
       if (pose === 'dive') rot = Math.atan2(ball.y - p.y, ball.x - p.x) + Math.PI / 2;
       drawCharacter(context, charAssets, clubIndex, p.number, sx, sy, poseName, {
         headband: p.role === 'GK',
+        keeper: p.role === 'GK', // V15: the keeper wears the keeper look
         rot,
         scaleMul: sc,
       });
@@ -1300,6 +1731,31 @@ export function createRenderer(canvas, assets) {
     if (scorer) {
       const sp = project(scorer.x, scorer.y);
       text(shortName(scorer).split(' ')[1] || shortName(scorer), sp.x, sp.y + 44, 12, PALETTE.gold, 'center', 'bold');
+    }
+  }
+
+  /** The referee (V17): drawn at refereeFor(state)'s world position,
+   *  projected like a player, in the all-black kit (drawReferee). The
+   *  pose is 'idle' — the referee stands and watches the play; the
+   *  figure is frozen mid-observation in the staged screenshots.
+   *  Drawn after the players so he is never hidden behind a player
+   *  (the 80px clearance ring in refereeFor already keeps him clear). */
+  function drawRefereeFigure(state, time) {
+    const ref = refereeFor(state);
+    const pos = project(ref.x, ref.y);
+    drawReferee(context, charAssets, pos.x, pos.y, 'idle', { scaleMul: pos.scale });
+  }
+
+  /** The linesmen (V18): one per touchline, standing on the strips the
+   *  boards moved back for (LINESMAN_SPOTS — fixed unzoomed screen
+   *  positions, so the zoom cameras carry them like the referee). They
+   *  wear the referee's kit — black, bald, numberless — so they read
+   *  as officials. Drawn after the referee, so neither hides the other.
+   *  The depth scale comes from the screen row (far top strip 0.85,
+   *  near bottom strip 1.05), like the stands at that depth. */
+  function drawLinesmen(state, time) {
+    for (const spot of LINESMAN_SPOTS) {
+      drawReferee(context, charAssets, spot.x, spot.y, 'idle', { scaleMul: standScaleAt(spot.y) });
     }
   }
 
@@ -1376,8 +1832,16 @@ export function createRenderer(canvas, assets) {
     const bShadowY = bp.y + 4 + LIGHT_DIR.y * ball.z * 0.22;
     const bShadowA = 0.35 * (1 - Math.min(0.4, ball.z / 400));
     drawSoftShadow(context, bShadowX, bShadowY, bShadowR, bShadowR * 0.5, LIGHT_ANGLE, bShadowA);
-    // Classic black-and-white panel ball.
-    context.fillStyle = PALETTE.ball;
+    // Classic black-and-white panel ball (V15, Rizky — "Buat bola ada
+    // gradasinya jangan seperti tempelan"): a radial gradient, bright
+    // top-left to dark bottom-right, so the ball reads as a round 3D
+    // object instead of a flat sticker — plus a soft shading overlay
+    // (clipped to the ball circle) so the black patches shade too.
+    const ballGrad = context.createRadialGradient(bx - br * 0.35, by - br * 0.35, br * 0.1, bx, by, br);
+    ballGrad.addColorStop(0, '#ffffff');
+    ballGrad.addColorStop(0.55, '#f1f3f5');
+    ballGrad.addColorStop(1, '#8a8f94');
+    context.fillStyle = ballGrad;
     context.beginPath();
     context.arc(bx, by, br, 0, Math.PI * 2);
     context.fill();
@@ -1400,6 +1864,133 @@ export function createRenderer(canvas, assets) {
       context.arc(bx + Math.cos(a) * br * 0.78, by + Math.sin(a) * br * 0.78, br * 0.22, 0, Math.PI * 2);
       context.fill();
     }
+    // Shading overlay: transparent top-left, dark bottom-right, clipped
+    // to the ball circle so the patches shade with the white.
+    context.save();
+    context.beginPath();
+    context.arc(bx, by, br, 0, Math.PI * 2);
+    context.clip();
+    const shade = context.createLinearGradient(bx - br, by - br, bx + br, by + br);
+    shade.addColorStop(0, 'rgba(0,0,0,0)');
+    shade.addColorStop(1, 'rgba(0,0,0,0.28)');
+    context.fillStyle = shade;
+    context.fillRect(bx - br, by - br, br * 2, br * 2);
+    context.restore();
+  }
+
+  /** V14 aim line (see aimLineFor): a CYAN line from the ball to the
+   *  goal plus a target ring on the goal line, like Neon Striker
+   *  Cup's line. Drawn after the ball, inside the camera zoom, so it
+   *  rides the shot close-up. Display only.
+   *  V16 (Rizky — "Semuanya", perbaikan #4): cyan, not gold — the gold
+   *  line was indistinguishable from the golden shot arc (same hue,
+   *  same glow), so a live shot read as one gold blur. Cyan is the
+   *  game's own accent (the ball-holder ring, RING_CYAN), so the aim
+   *  line and the shot arc now read as two different things. The shot
+   *  arc itself stays gold. */
+  function drawAimLine(state) {
+    const line = aimLineFor(state);
+    if (!line) return;
+    context.save();
+    context.strokeStyle = RING_CYAN;
+    context.fillStyle = 'rgba(0,245,212,0.25)';
+    context.lineWidth = 3;
+    context.shadowColor = 'rgba(0,245,212,0.9)';
+    context.shadowBlur = 8;
+    context.beginPath();
+    context.moveTo(line.x1, line.y1);
+    context.lineTo(line.x2, line.y2);
+    context.stroke();
+    context.shadowBlur = 0;
+    context.beginPath();
+    context.arc(line.x2, line.y2, 12, 0, Math.PI * 2);
+    context.fill();
+    context.stroke();
+    context.fillStyle = RING_CYAN;
+    context.beginPath();
+    context.arc(line.x2, line.y2, 3, 0, Math.PI * 2);
+    context.fill();
+    context.restore();
+  }
+
+  /** V14 live match stats (Rizky — statistik live di HUD, seperti
+   *  Golden Hour Derby / Solstice Strikers): a compact pill at the
+   *  top-left (x 76..396, y 12..40, clear of the floodlight tower
+   *  and the scoreboard) showing the numbers the game already
+   *  tracks — shots, shots on target, possession % — live, from
+   *  state.stats. Corners are NOT shown: the game has no corner
+   *  mechanic (the ball bounces off the boards and stays in play),
+   *  so there is no corner count to display — inventing one would
+   *  be fake data. Drawn as HUD, so it stays put in every close-up. */
+  function drawStatsPill(state) {
+    const s = state.stats;
+    const possTotal = Math.max(1, s.possession[0] + s.possession[1]);
+    const p0 = Math.round((s.possession[0] / possTotal) * 100);
+    const p1 = 100 - p0;
+    const line = `SHOTS ${s.shots[0]}-${s.shots[1]} · ON TGT ${s.onTarget[0]}-${s.onTarget[1]} · POS ${p0}%-${p1}%`;
+    const x = 76;
+    const y = 12;
+    const w = 320;
+    const h = 28;
+    context.fillStyle = 'rgba(8,18,12,0.88)';
+    context.strokeStyle = 'rgba(255,255,255,0.25)';
+    context.lineWidth = 1;
+    context.beginPath();
+    context.roundRect(x, y, w, h, 8);
+    context.fill();
+    context.stroke();
+    // Auto-fit: shrink the font (13 -> 11) if a big scoreline would
+    // overflow the pill.
+    let size = 13;
+    context.font = `bold ${size}px ${FONT}`;
+    while (size > 11 && context.measureText(line).width > w - 16) {
+      size -= 1;
+      context.font = `bold ${size}px ${FONT}`;
+    }
+    text(line, x + w / 2, y + 19, size, '#ffffff', 'center', 'bold');
+  }
+
+  /** V14 commentator ticker (Rizky — ticker komentator Bahasa
+   *  Indonesia, seperti Kampung Cup / Solstice Strikers): the bottom
+   *  strip (y 636..650, above the player panels, over the bottom
+   *  banner band) shows the LATEST live event from state.commentary —
+   *  kick-off, shot, save, goal, half-time, full time, penalties —
+   *  with the match minute, in white bold 13px on a dark strip.
+   *  Drawn as HUD (after the zoom is restored), so it stays put in
+   *  the goal/shot close-ups, where the zoomed bottom banner would
+   *  be off-screen. V18: moved DOWN 12px (was y 624..638) so the
+   *  grass strip for the linesman (y 624..636) stays visible green —
+   *  the old spot sat exactly on the new strip. It now covers the
+   *  bottom banner band instead (the top banner still carries
+   *  "SENJA CUP 2026"); the strip never overlaps the pitch or the
+   *  panels/minimap (they moved down to y=650). */
+  function drawTicker(state) {
+    const feed = state.commentary || [];
+    const last = feed.length ? feed[feed.length - 1] : null;
+    const home = CLUBS[state.homeClub];
+    const away = CLUBS[state.awayClub];
+    const line = last
+      ? `${last.minute}' ${last.text}`
+      : `1' Kick-off! ${home.name} vs ${away.name} dimulai!`;
+    context.fillStyle = 'rgba(8,18,12,1)';
+    context.fillRect(0, 636, FIELD.width, 14);
+    context.fillStyle = 'rgba(245,197,24,0.35)';
+    context.fillRect(0, 636, FIELD.width, 1);
+    context.fillRect(0, 649, FIELD.width, 1);
+    // Live dot, left edge — the strip is live commentary, not a label.
+    context.fillStyle = PALETTE.gold;
+    context.beginPath();
+    context.arc(20, 643, 4, 0, Math.PI * 2);
+    context.fill();
+    text(line, FIELD.width / 2, 647, 13, '#ffffff', 'center', 'bold');
+  }
+
+  /** Club name as a PS/FIFA broadcast writes it (V15, Rizky — "nama
+   *  clubnya jangan seperti itu namun seperti penulisan di game-game ps
+   *  saja"): "Pantai Senja", "Gelora Merdeka" — the full name without
+   *  the trailing " FC", never the "PSF"/"GMR" abbreviation. */
+  function displayName(club) {
+    return club.name.replace(/ FC$/, '');
   }
 
   function drawScoreboard(state) {
@@ -1410,6 +2001,21 @@ export function createRenderer(canvas, assets) {
     // 13-15px. Now the score is 28px, the team names 24px, the clock
     // 17px and the sub-labels 14px, on a taller (66px) more opaque panel
     // with a stronger edge — readable at a glance, like the target.
+    // V15 (Rizky): PS-style names + minutes-only clock. The full club
+    // names ("Pantai Senja", "Gelora Merdeka") sit left/right of the
+    // centred score — home right-aligned ending 52px left of centre,
+    // away left-aligned starting 52px right of centre — and auto-fit
+    // from 20px down to 15px so the longest name ("Bukit Angin United",
+    // 19 chars) still fits the 168px between the panel edge and the
+    // score.
+    // V15b (Rizky): the clock is elapsed "MM:SS" ("45:15", "55:00"),
+    // "SENJA CUP" is GONE from the panel (the gold "SENJA CUP 2026"
+    // boards above already carry the competition name; a PS scoreboard
+    // does not repeat it), and the bottom-right carries the half
+    // indicator "Match 1" / "Match 2" instead. The cup round, when the
+    // match is a cup tie, moves to the freed bottom-left corner so it
+    // never collides with "Match N". Layout now: top row names + score,
+    // bottom row clock (centred) + "Match N" (right) [+ cup round left].
     const home = CLUBS[state.homeClub];
     const away = CLUBS[state.awayClub];
     const w = 480;
@@ -1423,9 +2029,24 @@ export function createRenderer(canvas, assets) {
     context.strokeStyle = 'rgba(255,255,255,0.35)';
     context.lineWidth = 2;
     context.stroke();
-    text(home.short, x + 20, y + 34, 24, home.home, 'left', 'bold');
+    const nameMaxW = 168;
+    const homeName = displayName(home);
+    const awayName = displayName(away);
+    let homeSize = 20;
+    context.font = `bold ${homeSize}px ${FONT}`;
+    while (homeSize > 15 && context.measureText(homeName).width > nameMaxW) {
+      homeSize -= 1;
+      context.font = `bold ${homeSize}px ${FONT}`;
+    }
+    let awaySize = 20;
+    context.font = `bold ${awaySize}px ${FONT}`;
+    while (awaySize > 15 && context.measureText(awayName).width > nameMaxW) {
+      awaySize -= 1;
+      context.font = `bold ${awaySize}px ${FONT}`;
+    }
+    text(homeName, x + w / 2 - 52, y + 34, homeSize, home.home, 'right', 'bold');
     text(`${state.score[0]}  –  ${state.score[1]}`, x + w / 2, y + 34, 28, PALETTE.hudText, 'center', 'bold');
-    text(away.short, x + w - 20, y + 34, 24, away.home, 'right', 'bold');
+    text(awayName, x + w / 2 + 52, y + 34, awaySize, away.home, 'left', 'bold');
     const clock = state.phase === 'penalties' ? 'PEN' : clockText(state);
     // Sub-labels inside the panel (v5): they used to float below it, in
     // the ad-board band, where "SENJA CUP" sat cramped against the boards
@@ -1434,16 +2055,21 @@ export function createRenderer(canvas, assets) {
     // the v10 clock was muted vs the target's clear white time. Only the
     // clock changes; team names, score and sub-labels stay as they were.
     text(clock, x + w / 2, y + 58, 17, '#ffffff', 'center', 'bold');
-    if (state.cupRound) text(state.cupRound, x + w - 10, y + 58, 14, PALETTE.hudMuted, 'right');
-    text('SENJA CUP', x + 10, y + 58, 14, PALETTE.hudMuted, 'left');
+    // V15b: half indicator, bottom-right — "Match 1" in the first half,
+    // "Match 2" in the second (from the live half, never static). The
+    // cup round, when present, takes the freed bottom-left corner.
+    text(state.half === 2 ? 'Match 2' : 'Match 1', x + w - 10, y + 58, 14, PALETTE.hudMuted, 'right');
+    if (state.cupRound) text(state.cupRound, x + 10, y + 58, 14, PALETTE.hudMuted, 'left');
   }
 
   /** Minimap: the whole pitch shrunk to the bottom centre, with live dots. */
   function drawMinimap(state) {
     const x = 560;
-    const y = 638;
+    const y = 650; // V18: moved down 12px (was 638) so the ticker
+    // (now y 636..650) no longer overlaps its top edge; h 64 (was
+    // 76) so it still ends at y=714, inside the canvas.
     const w = 160;
-    const h = 76;
+    const h = 64;
     context.fillStyle = 'rgba(8,18,12,0.88)';
     context.strokeStyle = 'rgba(255,255,255,0.25)';
     context.lineWidth = 1;
@@ -1511,27 +2137,29 @@ export function createRenderer(canvas, assets) {
     const gk = state.teams[1].find((p) => p.role === 'GK');
     if (ctrl) {
       const x = 16;
-      const y = 638;
+      const y = 650; // V18: moved down 12px (was 638) so the ticker
+      // (now y 636..650) no longer overlaps the top edge; h 64 (was
+      // 76) so it still ends at y=714. Text/bars compressed to fit.
       const w = 280;
-      const h = 76;
+      const h = 64;
       panel(x, y, w, h);
-      text(`#${ctrl.number} ${shortName(ctrl)}`, x + 12, y + 24, 17, '#ffffff', 'left', 'bold');
-      text('STAMINA', x + 12, y + 46, 10, PALETTE.hudMuted, 'left', 'bold');
-      bar(x + 86, y + 38, 142, ctrl.stamina / 100, staminaColor(ctrl.stamina));
-      text('SHOT POWER', x + 12, y + 66, 10, PALETTE.hudMuted, 'left', 'bold');
+      text(`#${ctrl.number} ${shortName(ctrl)}`, x + 12, y + 18, 17, '#ffffff', 'left', 'bold');
+      text('STAMINA', x + 12, y + 36, 10, PALETTE.hudMuted, 'left', 'bold');
+      bar(x + 86, y + 30, 142, ctrl.stamina / 100, staminaColor(ctrl.stamina));
+      text('SHOT POWER', x + 12, y + 52, 10, PALETTE.hudMuted, 'left', 'bold');
       const power = Math.min(100, Math.round(ctrl.skill * 100));
-      bar(x + 86, y + 58, 142, power / 100, '#ff7b00');
-      text(`${power}%`, x + 236, y + 66, 12, '#ffffff', 'left', 'bold');
+      bar(x + 86, y + 46, 142, power / 100, '#ff7b00');
+      text(`${power}%`, x + 236, y + 52, 12, '#ffffff', 'left', 'bold');
     }
     if (gk) {
       const x = 984;
-      const y = 638;
+      const y = 650; // V18: as the left panel (was 638, h 76).
       const w = 280;
-      const h = 76;
+      const h = 64;
       panel(x, y, w, h);
-      text(`#${gk.number} ${shortName(gk)}`, x + w - 12, y + 30, 17, '#ffffff', 'right', 'bold');
-      text('STAMINA', x + 12, y + 58, 10, PALETTE.hudMuted, 'left', 'bold');
-      bar(x + 86, y + 50, 182, gk.stamina / 100, staminaColor(gk.stamina));
+      text(`#${gk.number} ${shortName(gk)}`, x + w - 12, y + 24, 17, '#ffffff', 'right', 'bold');
+      text('STAMINA', x + 12, y + 50, 10, PALETTE.hudMuted, 'left', 'bold');
+      bar(x + 86, y + 44, 182, gk.stamina / 100, staminaColor(gk.stamina));
     }
   }
 
@@ -1559,12 +2187,30 @@ export function createRenderer(canvas, assets) {
     // mockup's giant 3D "GOOOL!". Pulled back a little in v5 (104 -> 88)
     // and lifted, so it no longer sits over the middle of the pitch and
     // the sub-line no longer runs into the ball.
+    // V16 (Rizky — "Semuanya", perbaikan #2): GOOOL! lifted again
+    // (272 -> 228, glow tightened 18 -> 12) and the sub-line now sits
+    // on its own dark pill, so both lines read fully: the white sub
+    // used to sit straight on the celebrating players' light kits
+    // (white shorts / yellow jerseys), where it washed out, and the
+    // giant glowing GOOOL! crowded it from above — the first lift to
+    // 246 still left 206 gold glow pixels in the strip above the pill.
+    // The pill is the same dark panel the stats pill / ticker use;
+    // the text itself is unchanged.
     context.save();
     context.shadowColor = 'rgba(245,197,24,0.9)';
-    context.shadowBlur = 18;
-    text(banner.text, FIELD.width / 2, 272, 88, PALETTE.banner, 'center', 'bold');
+    context.shadowBlur = 12;
+    text(banner.text, FIELD.width / 2, 228, 88, PALETTE.banner, 'center', 'bold');
     context.restore();
     context.globalAlpha = alpha * 0.9;
+    context.font = `bold 24px ${FONT}`;
+    const subW = context.measureText(banner.sub).width;
+    context.fillStyle = 'rgba(8,18,12,0.85)';
+    context.beginPath();
+    context.roundRect(FIELD.width / 2 - subW / 2 - 18, 292, subW + 36, 36, 10);
+    context.fill();
+    context.strokeStyle = 'rgba(255,255,255,0.25)';
+    context.lineWidth = 1.5;
+    context.stroke();
     text(banner.sub, FIELD.width / 2, 318, 24, '#ffffff', 'center', 'bold');
     context.globalAlpha = 1;
   }
@@ -1681,8 +2327,9 @@ export function createRenderer(canvas, assets) {
     context.moveTo(3, -12);
     context.lineTo(4, -1);
     context.stroke();
-    // Shorts.
-    context.fillStyle = trim;
+    // Shorts (V15: the contrasting shorts colour, like the on-pitch
+    // players — not the trim, so the shorts read as shorts).
+    context.fillStyle = shortsColor(kit);
     context.beginPath();
     context.roundRect(-6, -18, 12, 7, 2);
     context.fill();
@@ -1787,7 +2434,10 @@ export function createRenderer(canvas, assets) {
     drawPitch();
     drawLightCones();
     drawAdBoards();
+    drawCornerFlags(); // V17: corner flags (mostly out of the zoomed frame)
     drawGoals();
+    drawRefereeFigure(state, ui.time); // V17: the referee, alone below the panel
+    drawLinesmen(state, ui.time); // V18: the linesmen on the touchline strips
     context.restore();
     drawScoreboard(state);
     context.fillStyle = 'rgba(6,14,9,0.62)';
@@ -1843,7 +2493,7 @@ export function createRenderer(canvas, assets) {
     const taken = [0, 0];
     const made = [0, 0];
     for (const k of pen.kicks) { taken[k.team] += 1; if (k.result === 'goal') made[k.team] += 1; }
-    text(`${CLUBS[state.homeClub].short} ${made[0]} – ${made[1]} ${CLUBS[state.awayClub].short}`, FIELD.width / 2, 200, 24, '#ffffff', 'center', 'bold');
+    text(`${displayName(CLUBS[state.homeClub])} ${made[0]} – ${made[1]} ${displayName(CLUBS[state.awayClub])}`, FIELD.width / 2, 200, 24, '#ffffff', 'center', 'bold');
     const kicks = pen.kicks.map((k) => (k.result === 'goal' ? '●' : '○')).join(' ');
     text(kicks || '—', FIELD.width / 2, 236, 20, PALETTE.muted, 'center');
     if (!pen.done) {
@@ -1895,16 +2545,24 @@ export function createRenderer(canvas, assets) {
     drawPitch();
     drawLightCones();
     drawAdBoards();
+    drawCornerFlags(); // V17: corner flags at the four pitch corners
     drawGoals();
     drawPlayers(state, ui.time);
+    drawRefereeFigure(state, ui.time); // V17: the referee, clear of the play
+    drawLinesmen(state, ui.time); // V18: the linesmen on the touchline strips
     drawBall(state);
+    drawAimLine(state); // V14: cyan aim line while a shot is live (V16: cyan, was gold)
     if (state.phase === 'goal') drawConfetti(state);
     if (zoomed) context.restore();
-    if (zoomed && state.phase === 'goal') drawGoalCrowd();
+    // V15: no goal-crowd frame here any more (see the note where the
+    // goalCrowd array used to be built) — only celebrating players may
+    // be on the pitch during a goal.
     drawScoreboard(state);
     if (ui.screen === SCREEN_PLAY || ui.screen === SCREEN_PAUSED) {
+      drawStatsPill(state); // V14: live stats pill, top-left
       drawMinimap(state);
       drawPlayerPanels(state);
+      drawTicker(state); // V14: live commentator ticker, bottom strip
     }
     if (state.banner) drawBanner(state);
     if (ui.screen === SCREEN_PAUSED) {
@@ -1912,7 +2570,7 @@ export function createRenderer(canvas, assets) {
       context.fillRect(0, 0, FIELD.width, FIELD.height);
       drawCentreNote([{ text: 'PAUSED', size: 36, bold: true, color: PALETTE.gold }, { text: 'P or Esc to resume · Enter to quit to the menu', size: 18 }]);
     } else if (state.phase === 'halftime' && ui.screen === SCREEN_PLAY) {
-      drawCentreNote([{ text: 'HALF TIME', size: 36, bold: true, color: PALETTE.gold }, { text: `${CLUBS[state.homeClub].short} ${state.score[0]} – ${state.score[1]} ${CLUBS[state.awayClub].short}`, size: 24 }]);
+      drawCentreNote([{ text: 'HALF TIME', size: 36, bold: true, color: PALETTE.gold }, { text: `${displayName(CLUBS[state.homeClub])} ${state.score[0]} – ${state.score[1]} ${displayName(CLUBS[state.awayClub])}`, size: 24 }]);
     } else if (ui.screen === SCREEN_OVER) {
       drawFulltime(state, ui);
     } else if (state.phase === 'penalties' && ui.screen === SCREEN_PLAY) {
@@ -1920,5 +2578,5 @@ export function createRenderer(canvas, assets) {
     }
   }
 
-  return { draw, view };
+  return { draw, view, denseDotCount: denseDots.length };
 }

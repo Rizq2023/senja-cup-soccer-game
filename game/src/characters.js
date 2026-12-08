@@ -24,11 +24,53 @@ export const UNIT_H = 75;
 /** Unit -> px scale for the 80px game character. */
 export const CHAR_SCALE = VIS_H / UNIT_H;
 
-/** Skin / hair / sock / shoe are shared by every club (one character template). */
-const SKIN = '#f2c89b';
+/** Skin tones (V15, Rizky — "Bisakah campur warna kulit pemain?"; V16
+ *  respread, 8 Des — "Semuanya"): four tones mixed across every squad,
+ *  like a real team — light, medium-light, tan, dark. A player keeps the
+ *  same tone in every scene (it is derived from his shirt number + club,
+ *  never random per frame). The head sprite (head.png, measured
+ *  face-skin average (248,206,166)) is multiply-tinted to the tone at
+ *  load time; the SVG body parts are built per tone.
+ *  V16: the V15 set ['#f7d7b5', '#f2c89b', ...] measured only 3 of 4
+ *  distinct — the multiply tint renders min(base, tone) per channel, so
+ *  '#f7d7b5' rendered (247,206,166) and '#f2c89b' rendered (242,200,155)
+ *  (Euclidean ~14) and both bucketed to the same tone. The new set
+ *  spreads the tones so every rendered pair is >= ~65 apart: light
+ *  (247,206,166), honey (226,164,104), tan (184,122,69), deep
+ *  (138,84,38). */
+export const SKIN_TONES = ['#f7d7b5', '#e2a468', '#b87a45', '#8a5426'];
+/** Measured average face-skin colour of game/assets/head.png (the tint
+ *  baseline for the multiply tint — see tintHeadImage). */
+const HEAD_SKIN_BASE = [248, 206, 166];
 const HAIR = '#2b2118';
 const SOCK = '#f1faee';
 const SHOE = '#20242a';
+
+/** Which of the four skin tones a player has: shirt number + club, so the
+ *  same player always has the same skin and the two teams do not mirror. */
+export function skinToneFor(clubIndex, number) {
+  return SKIN_TONES[((number || 10) + (clubIndex || 0)) % SKIN_TONES.length];
+}
+
+/** Hex #rrggbb -> [r, g, b]. */
+function hexRgb(hex) {
+  const h = hex.replace('#', '');
+  return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+}
+
+/** Shorts colour for a jersey (V15, Rizky — "Kenapa pemain kita seperti
+ *  tidak punya celana"): the shorts must CONTRAST with the jersey, so the
+ *  band at the hips reads as shorts instead of more shirt. Light jerseys
+ *  get dark-navy shorts, dark jerseys get white shorts. */
+export function shortsColor(jerseyHex) {
+  const [r, g, b] = hexRgb(jerseyHex);
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#1d3557' : '#f1faee';
+}
+
+/** How far the head sits above the torso so the neck shows (V15, Rizky —
+ *  "Kenapa pemain kita seperti tidak punya leher"): the head is lifted
+ *  this many units and a skin neck rect fills the gap. Unit space. */
+export const NECK_LIFT = 5;
 
 /** Dark number on a light kit, white number on a dark kit. */
 function numberColor(kit) {
@@ -54,6 +96,9 @@ export function shadeColor(hex, f) {
  * Build the per-club "look" (jersey/trim/numberColor/skin/hair/shorts/sock/
  * shoe) from a CLUBS entry. The jersey is the club home colour; the trim
  * is the club accent. Field names match eksperimen-v5/shared.js CHAR.
+ * V15: the shorts CONTRAST with the jersey (shortsColor) so the hips read
+ * as shorts, not more shirt; `skin` is the default tone (per-player tones
+ * come from skinToneFor + the tone part sets, see loadCharacterAssets).
  */
 export function clubLook(club) {
   return {
@@ -61,10 +106,56 @@ export function clubLook(club) {
     trim: club.accent,
     number: '10',
     numberColor: numberColor(club.home),
-    skin: SKIN,
+    skin: SKIN_TONES[1],
     hair: HAIR,
-    shorts: club.home,
+    shorts: shortsColor(club.home),
     sock: SOCK,
+    shoe: SHOE,
+  };
+}
+
+/** The goalkeeper look (V15, Rizky — "Bisakah motif atau warna baju setiap
+ *  kiper bedakan dengan pemain lainnya"): a keeper wears the club's
+ *  `keeper` colour (config.js — dark green for PSF, dark blue for GMR,
+ *  always far from both teams' outfield kits), white trim, black shorts.
+ *  The white headband stays as a second keeper marker. */
+export function keeperLook(club) {
+  return {
+    jersey: club.keeper || '#166534',
+    trim: '#f1faee',
+    number: '10',
+    numberColor: numberColor(club.keeper || '#166534'),
+    skin: SKIN_TONES[1],
+    hair: HAIR,
+    shorts: '#20242a',
+    sock: SOCK,
+    shoe: SHOE,
+  };
+}
+
+/** The referee look (V17, Rizky — "kasih jarak lapangan kosong untuk
+ *  wasit"): an all-black kit (black jersey, white trim, black shorts,
+ *  white socks) — far from both teams' outfield kits (PSF yellow, GMR
+ *  red) and from the keepers (dark green / dark blue), so the figure
+ *  reads as the referee at a glance. No headband (that is the keeper
+ *  marker). V18 (Rizky — "Apakah baju wasit memang ada nomor? Jika
+ *  tidak ada hapus saja!"): a real referee wears NO number — only a
+ *  badge, never a shirt number like a player — so `noNumber` omits
+ *  the number from the torso SVG entirely (clubSvgParts honours it).
+ *  The black kit + the bald head (baldHeadImage) are the identifiers.
+ *  Skin tone is fixed (honey) so the referee is the same person in
+ *  every scene. */
+export function refereeLook() {
+  return {
+    jersey: '#151515',
+    trim: '#f1faee',
+    number: '10',
+    numberColor: '#ffffff',
+    noNumber: true,
+    skin: SKIN_TONES[1],
+    hair: HAIR,
+    shorts: '#151515',
+    sock: '#f1faee',
     shoe: SHOE,
   };
 }
@@ -95,29 +186,28 @@ export const POSES = {
 // SVG parts — SALINAN PERSIS dari eksperimen-v5/shared.js svgParts.
 // Each part is a standalone SVG with its pivot at its origin.
 // ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// SVG parts — SALINAN PERSIS dari eksperimen-v5/shared.js svgParts, split
+// V15 into two sets so skin can vary per player without rebuilding the
+// jerseys: clubSvgParts (jersey/trim/shorts/sock/shoe/numbers — NO skin)
+// and toneSvgParts (skin only: the four SVG heads, the forearm + hand, the
+// thigh). The split parts share ONE coordinate frame with the original
+// single images (arm '-4 0 8 19', thigh '-4.5 0 9 11'), so drawing sleeve
+// + forearm at the same pivot/size/angle overlays exactly like the old
+// single arm image, and thighTop + thighSkin like the old thigh.
+// Each part is a standalone SVG with its pivot at its origin.
+// ---------------------------------------------------------------------------
 function svgWrap(inner, vb, w, h) {
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="${vb}">${inner}</svg>`;
 }
 
-export function svgParts(team, nums) {
+/** Club parts (no skin): sleeve, shorts-top, shin, torsos. `team` is a
+ *  clubLook / keeperLook. The torso's shorts band is TALLER now (V15:
+ *  y 18..27, was 19..26) and in the contrasting shorts colour, so the
+ *  shorts read clearly at the hips. */
+export function clubSvgParts(team, nums) {
   const C = team;
   const numbers = nums || [10];
-  const headFace = (mouth) => `
-    <rect x="-4.5" y="-9" width="9" height="11" fill="${C.skin}" stroke="#2b2118" stroke-width="0.8"/>
-    <circle cx="0" cy="-16" r="11" fill="${C.skin}" stroke="#2b2118" stroke-width="1.2"/>
-    <circle cx="-11" cy="-16" r="2.4" fill="${C.skin}" stroke="#2b2118" stroke-width="0.8"/>
-    <circle cx="11" cy="-16" r="2.4" fill="${C.skin}" stroke="#2b2118" stroke-width="0.8"/>
-    <path d="M -11 -15 Q -13 -30 0 -29 Q 13 -30 11 -15 Q 9 -21 5 -20 Q 3 -25 0 -20 Q -3 -24 -6 -20 Q -9 -21 -11 -15 Z" fill="${C.hair}" stroke="#2b2118" stroke-width="1"/>
-    <path d="M -6 -29 L -3 -33 L -1 -29 Z M 2 -30 L 5 -34 L 7 -29 Z" fill="${C.hair}" stroke="#2b2118" stroke-width="0.8"/>
-    <ellipse cx="-4" cy="-16" rx="1.6" ry="2.2" fill="#2b2118"/>
-    <ellipse cx="4" cy="-16" rx="1.6" ry="2.2" fill="#2b2118"/>
-    <circle cx="-3.4" cy="-16.8" r="0.6" fill="#fff"/><circle cx="4.6" cy="-16.8" r="0.6" fill="#fff"/>
-    <path d="M -6.5 -20.5 Q -4 -21.8 -1.5 -20.5 M 1.5 -20.5 Q 4 -21.8 6.5 -20.5" stroke="#2b2118" stroke-width="0.9" fill="none" stroke-linecap="round"/>
-    ${mouth}`;
-  const smile = `<path d="M -3 -10 Q 0 -7.5 3 -10" stroke="#2b2118" stroke-width="1" fill="none" stroke-linecap="round"/>`;
-  const focused = `<path d="M -3 -9.5 L 3 -9.5" stroke="#2b2118" stroke-width="1.2" fill="none" stroke-linecap="round"/>`;
-  const shout = `<ellipse cx="0" cy="-9" rx="2.4" ry="3" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/>`;
-  const cheer = `<ellipse cx="0" cy="-9" rx="3" ry="3.6" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/><ellipse cx="0" cy="-7.6" rx="1.5" ry="1.2" fill="#e88"/>`;
   const torsoSvg = (n) => `
       <defs><linearGradient id="jg" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="${C.jersey}"/><stop offset="1" stop-color="${shadeColor(C.jersey, 0.62)}"/>
@@ -127,28 +217,20 @@ export function svgParts(team, nums) {
       <path d="M -5 3 L 0 8 L 5 3" stroke="${C.trim}" stroke-width="1.4" fill="none"/>
       <rect x="-13" y="4" width="2.5" height="16" fill="${C.trim}"/>
       <rect x="10.5" y="4" width="2.5" height="16" fill="${C.trim}"/>
-      <text x="0" y="15" font-family="system-ui, sans-serif" font-size="11" font-weight="bold" fill="${C.numberColor}" text-anchor="middle">${n}</text>
-      <rect x="-11" y="19" width="22" height="7" rx="2" fill="${C.shorts}" stroke="#2b2118" stroke-width="0.8"/>`;
+      ${C.noNumber ? '' : `<text x="0" y="15" font-family="system-ui, sans-serif" font-size="11" font-weight="bold" fill="${C.numberColor}" text-anchor="middle">${n}</text>`}
+      <rect x="-11" y="18" width="22" height="9" rx="2" fill="${C.shorts}" stroke="#2b2118" stroke-width="0.8"/>`;
   const out = {
-    // pivot = neck (0,0); head spans -30..+2 in y
-    headSmile: svgWrap(headFace(smile), '-15 -30 30 32', 30, 32),
-    headShout: svgWrap(headFace(shout), '-15 -30 30 32', 30, 32),
-    headCheer: svgWrap(headFace(cheer), '-15 -30 30 32', 30, 32),
-    headFocused: svgWrap(headFace(focused), '-15 -30 30 32', 30, 32),
-    // pivot = shoulder (0,0); arm hangs 0..19 in y
-    arm: svgWrap(`
+    // pivot = shoulder (0,0); the sleeve covers y 0..6 of the 19-unit arm
+    sleeve: svgWrap(`
       <defs><linearGradient id="jg" x1="0" y1="0" x2="0" y2="1">
         <stop offset="0" stop-color="${C.jersey}"/><stop offset="1" stop-color="${shadeColor(C.jersey, 0.62)}"/>
       </linearGradient></defs>
       <rect x="-4" y="0" width="8" height="6" fill="url(#jg)" stroke="#2b2118" stroke-width="0.7"/>
-      <rect x="-4" y="4.5" width="8" height="1.5" fill="${C.trim}"/>
-      <rect x="-3.2" y="5" width="6.4" height="11" rx="3" fill="${C.skin}" stroke="#2b2118" stroke-width="0.7"/>
-      <circle cx="0" cy="17.5" r="2.8" fill="${C.skin}" stroke="#2b2118" stroke-width="0.7"/>`,
+      <rect x="-4" y="4.5" width="8" height="1.5" fill="${C.trim}"/>`,
       '-4 0 8 19', 8, 19),
-    // pivot = hip (0,0); thigh spans 0..11 in y
-    thigh: svgWrap(`
-      <rect x="-4.5" y="0" width="9" height="4.5" fill="${C.shorts}"/>
-      <rect x="-4" y="4" width="8" height="7" rx="3.5" fill="${C.skin}" stroke="#2b2118" stroke-width="0.7"/>`,
+    // pivot = hip (0,0); the shorts top covers y 0..5.5 of the 11-unit thigh
+    thighTop: svgWrap(`
+      <rect x="-4.5" y="0" width="9" height="5.5" fill="${C.shorts}"/>`,
       '-4.5 0 9 11', 9, 11),
     // pivot = knee (0,0); shin spans 0..12 in y (sock + shoe)
     shin: svgWrap(`
@@ -163,6 +245,44 @@ export function svgParts(team, nums) {
   return out;
 }
 
+/** Skin-tone parts (skin only): the four SVG heads, the forearm + hand,
+ *  the thigh. `skin` is one of SKIN_TONES. The forearm / thighSkin share
+ *  the arm / thigh frames, so they overlay their club halves exactly. */
+export function toneSvgParts(skin) {
+  const headFace = (mouth) => `
+    <rect x="-4.5" y="-9" width="9" height="11" fill="${skin}" stroke="#2b2118" stroke-width="0.8"/>
+    <circle cx="0" cy="-16" r="11" fill="${skin}" stroke="#2b2118" stroke-width="1.2"/>
+    <circle cx="-11" cy="-16" r="2.4" fill="${skin}" stroke="#2b2118" stroke-width="0.8"/>
+    <circle cx="11" cy="-16" r="2.4" fill="${skin}" stroke="#2b2118" stroke-width="0.8"/>
+    <path d="M -11 -15 Q -13 -30 0 -29 Q 13 -30 11 -15 Q 9 -21 5 -20 Q 3 -25 0 -20 Q -3 -24 -6 -20 Q -9 -21 -11 -15 Z" fill="${HAIR}" stroke="#2b2118" stroke-width="1"/>
+    <path d="M -6 -29 L -3 -33 L -1 -29 Z M 2 -30 L 5 -34 L 7 -29 Z" fill="${HAIR}" stroke="#2b2118" stroke-width="0.8"/>
+    <ellipse cx="-4" cy="-16" rx="1.6" ry="2.2" fill="#2b2118"/>
+    <ellipse cx="4" cy="-16" rx="1.6" ry="2.2" fill="#2b2118"/>
+    <circle cx="-3.4" cy="-16.8" r="0.6" fill="#fff"/><circle cx="4.6" cy="-16.8" r="0.6" fill="#fff"/>
+    <path d="M -6.5 -20.5 Q -4 -21.8 -1.5 -20.5 M 1.5 -20.5 Q 4 -21.8 6.5 -20.5" stroke="#2b2118" stroke-width="0.9" fill="none" stroke-linecap="round"/>
+    ${mouth}`;
+  const smile = `<path d="M -3 -10 Q 0 -7.5 3 -10" stroke="#2b2118" stroke-width="1" fill="none" stroke-linecap="round"/>`;
+  const focused = `<path d="M -3 -9.5 L 3 -9.5" stroke="#2b2118" stroke-width="1.2" fill="none" stroke-linecap="round"/>`;
+  const shout = `<ellipse cx="0" cy="-9" rx="2.4" ry="3" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/>`;
+  const cheer = `<ellipse cx="0" cy="-9" rx="3" ry="3.6" fill="#7a2e2e" stroke="#2b2118" stroke-width="0.8"/><ellipse cx="0" cy="-7.6" rx="1.5" ry="1.2" fill="#e88"/>`;
+  return {
+    // pivot = neck (0,0); head spans -30..+2 in y
+    headSmile: svgWrap(headFace(smile), '-15 -30 30 32', 30, 32),
+    headShout: svgWrap(headFace(shout), '-15 -30 30 32', 30, 32),
+    headCheer: svgWrap(headFace(cheer), '-15 -30 30 32', 30, 32),
+    headFocused: svgWrap(headFace(focused), '-15 -30 30 32', 30, 32),
+    // pivot = shoulder (0,0); the forearm + hand cover y 5..19 of the arm
+    forearm: svgWrap(`
+      <rect x="-3.2" y="5" width="6.4" height="11" rx="3" fill="${skin}" stroke="#2b2118" stroke-width="0.7"/>
+      <circle cx="0" cy="17.5" r="2.8" fill="${skin}" stroke="#2b2118" stroke-width="0.7"/>`,
+      '-4 0 8 19', 8, 19),
+    // pivot = hip (0,0); the bare thigh covers y 5..11 of the thigh
+    thighSkin: svgWrap(`
+      <rect x="-4" y="5" width="8" height="6" rx="3.5" fill="${skin}" stroke="#2b2118" stroke-width="0.7"/>`,
+      '-4.5 0 9 11', 9, 11),
+  };
+}
+
 function loadImage(src) {
   return new Promise((resolve) => {
     const img = new Image();
@@ -172,9 +292,8 @@ function loadImage(src) {
   });
 }
 
-/** Load every SVG part for one club look as Images (data-URL, no network). */
-export async function loadSvgParts(look, nums) {
-  const parts = svgParts(look, nums);
+/** Load a set of SVG strings as Images (data-URL, no network). */
+async function loadSvgSet(parts) {
   const out = {};
   const jobs = Object.entries(parts).map(([k, svg]) => new Promise((resolve) => {
     const img = new Image();
@@ -184,6 +303,97 @@ export async function loadSvgParts(look, nums) {
   }));
   await Promise.all(jobs);
   return out;
+}
+
+/** Multiply-tint the sprite head to a skin tone (V15): the face skin in
+ *  head.png averages HEAD_SKIN_BASE, so filling with tone/base per channel
+ *  (clamped to 1) shifts the skin to the tone while the dark hair and eyes
+ *  stay dark (multiply only darkens them slightly). Returns a canvas,
+ *  usable as a drawImage source — drawHybridChar reads width/height when
+ *  naturalWidth is undefined (a canvas has none).
+ *  V15b: the multiply fill is FULLY OPAQUE, so it also fills head.png's
+ *  transparent corners — every player grew a white box behind his head.
+ *  The fix re-applies the ORIGINAL alpha afterwards (destination-in with
+ *  the source image): the tinted colour survives only where the sprite
+ *  was opaque, and the transparent corners stay transparent — the head
+ *  reads clean again, like V14, while the skin tone still varies. */
+function tintHeadImage(img, tone) {
+  const [tr, tg, tb] = hexRgb(tone);
+  const r = Math.min(1, tr / HEAD_SKIN_BASE[0]);
+  const g = Math.min(1, tg / HEAD_SKIN_BASE[1]);
+  const b = Math.min(1, tb / HEAD_SKIN_BASE[2]);
+  const c = document.createElement('canvas');
+  // A canvas source has no naturalWidth — fall back to width/height
+  // (baldHeadImage passes a repainted canvas back through here).
+  c.width = img.naturalWidth || img.width;
+  c.height = img.naturalHeight || img.height;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  ctx.globalCompositeOperation = 'multiply';
+  ctx.fillStyle = `rgb(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)})`;
+  ctx.fillRect(0, 0, c.width, c.height);
+  // Restore the sprite's own alpha: keep the tinted colour only where
+  // the original image was opaque (destination-in masks by the source
+  // image's alpha, including its anti-aliased edges).
+  ctx.globalCompositeOperation = 'destination-in';
+  ctx.drawImage(img, 0, 0);
+  ctx.globalCompositeOperation = 'source-over';
+  return c;
+}
+
+/** A bald version of the sprite head (V18, Rizky — "Wasi kasih kepala
+ *  botak saja"). The hair in head.png is ONE connected dark mass — the
+ *  crown on top plus the sides framing the face — while the eyes, brows
+ *  and mouth are separate dark islands inside the face, divided from
+ *  the hair by skin. A flood fill from the topmost dark pixel (the hair
+ *  crown — the face sits lower) repaints ONLY that connected hair mass
+ *  with the base skin colour, so the face keeps every feature and the
+ *  head becomes uniformly skin: a bald head with the same silhouette
+ *  and the same skin tone as the face. The repainted canvas is then
+ *  multiply-tinted like tintHeadImage, so the bald scalp tints to
+ *  exactly the face's tone (the repaint uses HEAD_SKIN_BASE, the tint
+ *  baseline, so both end up the same colour). */
+function baldHeadImage(img, tone) {
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const c = document.createElement('canvas');
+  c.width = w; c.height = h;
+  const ctx = c.getContext('2d');
+  ctx.drawImage(img, 0, 0);
+  const imageData = ctx.getImageData(0, 0, w, h);
+  const d = imageData.data;
+  // Hair-dark: opaque and dark brown/black (the hair is #2b2118; the
+  // face skin is ~(248,206,166), far above this threshold, so the fill
+  // can never leak into the face).
+  const isHair = (i) => d[i + 3] > 128 && d[i] < 120 && d[i + 1] < 110 && d[i + 2] < 100;
+  // Seed: the topmost dark pixel — the hair crown.
+  let seed = -1;
+  for (let i = 0; i < d.length; i += 4) {
+    if (isHair(i)) { seed = i; break; }
+  }
+  if (seed >= 0) {
+    const seen = new Uint8Array(w * h);
+    const stack = [seed];
+    seen[seed / 4] = 1;
+    while (stack.length) {
+      const cur = stack.pop();
+      d[cur] = HEAD_SKIN_BASE[0];
+      d[cur + 1] = HEAD_SKIN_BASE[1];
+      d[cur + 2] = HEAD_SKIN_BASE[2];
+      const px = (cur / 4) % w;
+      const py = Math.floor((cur / 4) / w);
+      const nb = [];
+      if (px > 0) nb.push(cur - 4);
+      if (px < w - 1) nb.push(cur + 4);
+      if (py > 0) nb.push(cur - w * 4);
+      if (py < h - 1) nb.push(cur + w * 4);
+      for (const n of nb) {
+        if (!seen[n / 4] && isHair(n)) { seen[n / 4] = 1; stack.push(n); }
+      }
+    }
+  }
+  ctx.putImageData(imageData, 0, 0);
+  return tintHeadImage(c, tone);
 }
 
 // ---------------------------------------------------------------------------
@@ -263,21 +473,39 @@ export function drawHybridChar(ctx, parts, headImg, x, groundY, poseName, scale,
   ctx.translate(0, p.bob * S);
   ctx.rotate(p.lean);
   ctx.scale(S / Math.sqrt(squash), S * squash);
-  // back arm (left), back leg, torso, front leg, front arm, head
-  drawPart(ctx, parts.arm, -15, -42, p.armL, 8, 19);
-  drawPart(ctx, parts.thigh, -4, -23, p.thighL, 9, 11);
+  // back arm (left), back leg, torso, front leg, front arm, neck, head.
+  // V15: the arm is sleeve + forearm and the thigh is shorts-top + bare
+  // thigh, drawn at the same pivots/sizes/angles as the old single images
+  // — so the silhouette is unchanged, only the skin tone varies per player.
+  drawPart(ctx, parts.sleeve, -15, -42, p.armL, 8, 19);
+  drawPart(ctx, parts.forearm, -15, -42, p.armL, 8, 19);
+  drawPart(ctx, parts.thighTop, -4, -23, p.thighL, 9, 11);
+  drawPart(ctx, parts.thighSkin, -4, -23, p.thighL, 9, 11);
   drawPart(ctx, parts.shin, -4 + Math.sin(p.thighL) * 11, -23 + Math.cos(p.thighL) * 11, p.thighL + p.shinL, 9, 13);
   drawPart(ctx, torsoImg, 0, -43, 0, 28, 27);
-  drawPart(ctx, parts.thigh, 4, -23, p.thighR, 9, 11);
+  drawPart(ctx, parts.thighTop, 4, -23, p.thighR, 9, 11);
+  drawPart(ctx, parts.thighSkin, 4, -23, p.thighR, 9, 11);
   drawPart(ctx, parts.shin, 4 + Math.sin(p.thighR) * 11, -23 + Math.cos(p.thighR) * 11, p.thighR + p.shinR, 9, 13);
-  drawPart(ctx, parts.arm, 15, -42, p.armR, 8, 19);
+  drawPart(ctx, parts.sleeve, 15, -42, p.armR, 8, 19);
+  drawPart(ctx, parts.forearm, 15, -42, p.armR, 8, 19);
+  // Neck (V15): a skin column between the head and the jersey. The head is
+  // lifted NECK_LIFT above the torso top (-43), so the neck shows as a
+  // short skin band instead of the head sitting straight on the shirt.
+  if (o.skin) {
+    ctx.fillStyle = o.skin;
+    ctx.fillRect(-4.5, -43 - NECK_LIFT - 2, 9, NECK_LIFT + 4);
+  }
   if (headImg) {
     // sprite head: same HEIGHT as the SVG head (32 units) so B and C heads
     // match; width follows the crop aspect, narrowed x0.92 (Fase 1: kepala
     // C terlalu lebar). Head tilts slightly with the pose (rotated around
-    // the neck pivot at y=-43).
-    const hh = 32, hw = hh * (headImg.naturalWidth / headImg.naturalHeight) * 0.92;
-    ctx.save(); ctx.translate(0, -43); ctx.rotate(p.headTilt || 0);
+    // the neck pivot at y=-43-NECK_LIFT). (A tinted head is a canvas, not
+    // an Image, so naturalWidth is undefined — fall back to width/height.)
+    const hh = 32;
+    const iw = headImg.naturalWidth || headImg.width;
+    const ih = headImg.naturalHeight || headImg.height;
+    const hw = hh * (iw / ih) * 0.92;
+    ctx.save(); ctx.translate(0, -43 - NECK_LIFT); ctx.rotate(p.headTilt || 0);
     ctx.drawImage(headImg, -hw / 2, -hh + 2, hw, hh);
     if (o.headband) {
       // White sweatband across the forehead (goalkeeper marker).
@@ -293,7 +521,7 @@ export function drawHybridChar(ctx, parts, headImg, x, groundY, poseName, scale,
   } else {
     // Fallback: SVG head (same geometry as drawSvgChar in shared.js).
     const headKey = { smile: 'headSmile', focused: 'headFocused', shout: 'headShout', cheer: 'headCheer' }[p.head] || 'headSmile';
-    drawPart(ctx, parts[headKey], 0, -43, p.headTilt || 0, 30, 32, -32);
+    drawPart(ctx, parts[headKey], 0, -43 - NECK_LIFT, p.headTilt || 0, 30, 32, -32);
   }
   ctx.restore();
 }
@@ -320,11 +548,40 @@ function loadHeadImage(timeoutMs = 10000) {
 
 export async function loadCharacterAssets() {
   const parts = [];
+  const keeperParts = [];
   for (const club of CLUBS) {
-    parts.push(await loadSvgParts(clubLook(club), ALL_NUMBERS));
+    parts.push(await loadSvgSet(clubSvgParts(clubLook(club), ALL_NUMBERS)));
+    keeperParts.push(await loadSvgSet(clubSvgParts(keeperLook(club), ALL_NUMBERS)));
   }
+  const tones = [];
+  for (const tone of SKIN_TONES) tones.push(await loadSvgSet(toneSvgParts(tone)));
   const headImg = await loadHeadImage();
-  return { parts, headImg };
+  // One multiply-tinted head per skin tone (V15); headImg itself is kept
+  // as the untinted original (the section-12 "sprite head loaded" check
+  // and any caller that wants the plain head). Null when the PNG failed
+  // to load — the renderer then falls back to the SVG heads.
+  const headImgs = headImg ? SKIN_TONES.map((tone) => tintHeadImage(headImg, tone)) : [null, null, null, null];
+  // The referee (V17): the black-kit look merged with the fixed honey
+  // skin tone, plus the honey-tinted head — a single part set, like one
+  // club's merged set, so drawReferee is one drawHybridChar call.
+  // V18 (Rizky — "Wasi kasih kepala botak saja"): the referee is bald
+  // — the hair mass is repainted with the base skin colour, then
+  // tinted to the same honey tone as the face, so the scalp matches.
+  const refereeClubParts = await loadSvgSet(clubSvgParts(refereeLook(), ALL_NUMBERS));
+  const refereeParts = { ...refereeClubParts, ...tones[1] };
+  const refereeHead = headImg ? baldHeadImage(headImg, SKIN_TONES[1]) : null;
+  // Merged part sets per (club, keeper?, tone), so drawCharacter does not
+  // build an object per player per frame: merged[club][0|1][toneIndex].
+  const merged = [];
+  for (let c = 0; c < CLUBS.length; c += 1) {
+    merged[c] = [[], []];
+    for (let k = 0; k < 2; k += 1) {
+      for (let t = 0; t < SKIN_TONES.length; t += 1) {
+        merged[c][k][t] = { ...(k === 1 ? keeperParts[c] : parts[c]), ...tones[t] };
+      }
+    }
+  }
+  return { parts, keeperParts, tones, headImg, headImgs, merged, refereeParts, refereeHead };
 }
 
 /**
@@ -333,17 +590,44 @@ export async function loadCharacterAssets() {
  * clubIndex: index into CLUBS. number: shirt number (for the torso).
  * poseName: key of POSES ('run'/'dribble' are resolved by the caller into
  * runA/runB and dribble/dribbleB; 'kick' is resolved into 'follow').
- * opts: { headband, rot }.
+ * opts: { headband, rot, keeper, scaleMul }. V15: the skin tone comes from
+ * the shirt number + club (skinToneFor) and the keeper wears the keeper
+ * look (opts.keeper) — so the same player always has the same skin and
+ * the keeper is always visibly different.
  */
 export function drawCharacter(ctx, assets, clubIndex, number, x, groundY, poseName, opts = {}) {
-  const parts = assets.parts[clubIndex];
-  if (!parts) return;
+  const toneIndex = SKIN_TONES.indexOf(skinToneFor(clubIndex, number));
+  const keeper = !!opts.keeper;
+  const merged = assets.merged
+    ? assets.merged[clubIndex][keeper ? 1 : 0][toneIndex]
+    : assets.parts[clubIndex]; // fallback for hand-built assets in tests
+  const head = assets.headImgs ? assets.headImgs[toneIndex] : assets.headImg;
   // V7: scaleMul (depth scale from the projection) scales the whole
   // figure — 1 when omitted, so the offscreen silhouette test is
   // unaffected.
-  drawHybridChar(ctx, parts, assets.headImg, x, groundY, poseName, CHAR_SCALE * (opts.scaleMul || 1), {
+  drawHybridChar(ctx, merged, head, x, groundY, poseName, CHAR_SCALE * (opts.scaleMul || 1), {
     number,
     headband: !!opts.headband,
     rot: opts.rot || 0,
+    skin: SKIN_TONES[toneIndex],
+  });
+}
+
+/**
+ * Draw the referee (V17). Same hybrid character system as the players,
+ * but the all-black kit from refereeLook() — never a club kit, never a
+ * headband. The referee stands and watches (pose 'idle' in the staged
+ * scenes); the caller may pass 'run'/'runA'/'runB' while play moves.
+ * opts: { rot, scaleMul }. Falls back to the first club's parts when
+ * the referee part set is missing (hand-built assets in tests).
+ */
+export function drawReferee(ctx, assets, x, groundY, poseName, opts = {}) {
+  const parts = assets.refereeParts || assets.parts[0];
+  const head = assets.refereeHead || assets.headImg;
+  drawHybridChar(ctx, parts, head, x, groundY, poseName, CHAR_SCALE * (opts.scaleMul || 1), {
+    number: 10,
+    headband: false,
+    rot: opts.rot || 0,
+    skin: SKIN_TONES[1],
   });
 }
